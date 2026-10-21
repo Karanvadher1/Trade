@@ -111,7 +111,7 @@ def should_place_auto_exit(
         return False
 
     status = str(getattr(execution, "status", "") or "").lower()
-    if status in {"filled", "completed", "complete", "cancelled", "canceled", "rejected"}:
+    if status in {"cancelled", "canceled", "rejected", "failed"}:
         return False
 
     sold = int(merged_meta.get("sold_quantity") or 0)
@@ -162,3 +162,96 @@ def has_oco_pair(parent_meta: dict) -> bool:
         parent_meta.get("sl_sell_order_id") or parent_meta.get("sl_sell_execution_id")
     )
     return has_target and has_sl
+
+
+async def try_place_auto_exit_if_needed(
+    session,
+    execution: TradeExecutionModel,
+    signal=None,
+) -> bool:
+    """
+    Place Target + SL at the broker as soon as the buy is filled.
+
+    Called from:
+    - right after buy place (market fills are often instant)
+    - portfolio stream order updates
+    - periodic sync (fallback)
+
+    Upstox then owns the resting exits; we only cancel the OCO sibling on fill.
+    """
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    if session is None or not isinstance(session, AsyncSession):
+        return False
+
+    meta_before = dict(execution.metadata_ or {})
+    meta = dict(meta_before)
+    if not should_place_auto_exit(execution, meta_before, meta):
+        return False
+
+    if signal is None:
+        from app.infrastructure.database.models import TradeSignalModel
+
+        signal = await session.get(TradeSignalModel, execution.signal_id)
+    if signal is None:
+        logger.warning(
+            "Auto Target+SL skipped — no signal for execution %s", execution.id
+        )
+        return False
+
+    meta["auto_exit_attempted_at"] = datetime.now(timezone.utc).isoformat()
+    execution.metadata_ = meta
+
+    from app.api.v1.orders import _make_order_service
+
+    try:
+        service = _make_order_service(session)
+        if await service.place_auto_exit_orders(execution, signal):
+            logger.info("Auto Target+SL placed for buy execution %s", execution.id)
+            return True
+
+        remaining = int(execution.quantity or 0) - int(
+            (execution.metadata_ or {}).get("sold_quantity") or 0
+        )
+        if remaining <= 0:
+            meta = dict(execution.metadata_ or {})
+            meta["auto_exit_placed"] = True
+            meta["phase"] = "complete"
+            execution.metadata_ = meta
+            logger.info(
+                "Auto Target+SL skipped for %s — position already flat",
+                execution.id,
+            )
+            return True
+
+        logger.warning(
+            "Auto Target+SL did not complete for %s — will retry",
+            execution.id,
+        )
+        meta = dict(execution.metadata_ or {})
+        meta["auto_exit_attempted_at"] = datetime.now(timezone.utc).isoformat()
+        if not meta.get("auto_exit_placed") and not has_oco_pair(meta):
+            detail = meta.get("exit_last_error") or meta.get("status_detail")
+            meta["auto_exit_last_error"] = detail or "Target/SL not placed yet"
+            if not meta.get("sell_order_open"):
+                meta["status_detail"] = (
+                    f"Auto exit pending: {meta['auto_exit_last_error']}"
+                )
+            execution.metadata_ = meta
+        return False
+    except Exception as exc:
+        logger.error("Auto exit placement failed for %s: %s", execution.id, exc)
+        meta = dict(execution.metadata_ or {})
+        meta["auto_exit_attempted_at"] = datetime.now(timezone.utc).isoformat()
+        meta["auto_exit_last_error"] = str(exc)[:240]
+        meta["status_detail"] = f"Auto exit failed: {str(exc)[:160]}"
+        execution.metadata_ = meta
+        try:
+            await session.commit()
+        except Exception:
+            logger.debug("auto-exit error persist commit failed", exc_info=True)
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+        return False

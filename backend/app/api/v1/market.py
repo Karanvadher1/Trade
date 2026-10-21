@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends
@@ -6,12 +7,19 @@ from fastapi import APIRouter, Depends
 from app.dependencies.upstox_token import ensure_upstox_token
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.schemas import MarketOverviewResponse, MarketQuoteResponse, OptionInfoResponse
+from app.api.v1.schemas import (
+    MarketOverviewResponse,
+    MarketQuoteResponse,
+    OptionChainGridResponse,
+    OptionInfoResponse,
+)
 from app.config import get_settings
 from app.container import create_services
 from app.infrastructure.database.session import get_db_session
 from app.infrastructure.upstox.market_data import UpstoxMarketDataService
 from app.services.option_resolver import OptionResolverService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/market",
@@ -20,6 +28,18 @@ router = APIRouter(
 )
 
 _last_market_overview: MarketOverviewResponse | None = None
+
+
+def _chain_grid_has_keys(grid: dict | None) -> bool:
+    if not grid:
+        return False
+    for section in ("below_spot", "above_spot"):
+        for row in grid.get(section, []) or []:
+            for leg_key in ("ce", "pe"):
+                leg = row.get(leg_key) if isinstance(row, dict) else None
+                if isinstance(leg, dict) and str(leg.get("instrument_key") or "").strip():
+                    return True
+    return False
 
 
 def _activate_chart(timeframe: str, chart_split) -> None:
@@ -88,14 +108,27 @@ def _monitor_market_snapshot(monitor) -> MarketOverviewResponse | None:
 
     nifty_f = float(nifty)
     ts = datetime.utcnow()
+    ohlc = getattr(monitor, "nifty_session_ohlc", None)
+    if ohlc:
+        open_f, high_f, low_f, close_f = (float(x) for x in ohlc)
+    else:
+        # Prefer last REST day range over stubbing High=Low=LTP.
+        prior = _last_market_overview
+        if prior and abs(prior.nifty.high - prior.nifty.low) > 0.05:
+            open_f = prior.nifty.open
+            high_f = max(prior.nifty.high, nifty_f)
+            low_f = min(prior.nifty.low, nifty_f) if prior.nifty.low > 0 else nifty_f
+            close_f = nifty_f
+        else:
+            open_f = high_f = low_f = close_f = nifty_f
     return MarketOverviewResponse(
         nifty=MarketQuoteResponse(
             symbol="NIFTY",
             ltp=nifty_f,
-            open=nifty_f,
-            high=nifty_f,
-            low=nifty_f,
-            close=nifty_f,
+            open=open_f,
+            high=high_f,
+            low=low_f,
+            close=close_f,
             volume=0,
             timestamp=ts,
         ),
@@ -181,6 +214,22 @@ async def _fetch_market_overview_from_upstox() -> MarketOverviewResponse:
         ),
     )
     _last_market_overview = overview
+    # Seed live session High/Low so WS snapshot does not stub them to LTP.
+    try:
+        from app.app_state import get_app_state
+
+        state = get_app_state()
+        monitor = state.market_monitor if state else None
+        if monitor:
+            monitor._update_nifty_session_ohlc(
+                nifty_quote.ltp,
+                open_=nifty_quote.open,
+                high=nifty_quote.high,
+                low=nifty_quote.low,
+                close=nifty_quote.close,
+            )
+    except Exception:
+        pass
     return overview
 
 
@@ -196,6 +245,91 @@ async def get_market_overview():
         status_code=503,
         detail="Market data temporarily unavailable — try again shortly",
     )
+
+
+@router.get("/option-chain", response_model=OptionChainGridResponse)
+async def get_option_chain_grid(depth: int = 4):
+    from decimal import Decimal
+
+    from app.app_state import get_app_state
+    from app.core.exceptions import UpstoxAPIError
+    from fastapi import HTTPException
+
+    services = create_services()
+    option_resolver: OptionResolverService = services["option_resolver"]
+    settings = get_settings()
+
+    spot: Decimal | None = None
+    state = get_app_state()
+    monitor = state.market_monitor if state else None
+    if monitor and monitor.latest_nifty > 0:
+        spot = monitor.latest_nifty
+
+    if spot is None:
+        try:
+            overview = await resolve_market_overview()
+            if overview and overview.nifty.ltp > 0:
+                spot = Decimal(str(overview.nifty.ltp))
+        except Exception:
+            spot = None
+
+    if spot is None:
+        try:
+            from app.infrastructure.upstox.market_data import resolve_quote
+
+            market_data: UpstoxMarketDataService = services["market_data"]
+            quotes = await market_data.get_quote([settings.nifty_instrument_key])
+            nifty_quote = resolve_quote(quotes, settings.nifty_instrument_key)
+            if nifty_quote:
+                spot = nifty_quote.ltp
+        except UpstoxAPIError:
+            spot = None
+
+    if spot is None or spot <= 0:
+        raise HTTPException(status_code=503, detail="NIFTY spot unavailable")
+
+    cached = getattr(monitor, "_chain_grid_cache", None) if monitor else None
+    grid = None
+    try:
+        grid = await option_resolver.resolve_option_chain_grid(spot, depth=depth)
+    except Exception as exc:
+        from app.infrastructure.upstox.rate_limit import note_rate_limited_from_error
+
+        note_rate_limited_from_error(exc)
+        logger.warning("Option chain fetch failed: %s", exc)
+        grid = cached if _chain_grid_has_keys(cached) else None
+        if grid is None:
+            grid = option_resolver._fallback_chain_grid(spot, depth=depth)
+
+    # Prefer a previously warmed live grid over a hollow fallback (no keys / no LTP).
+    if not _chain_grid_has_keys(grid) and _chain_grid_has_keys(cached):
+        logger.info("Option chain returning warmed cache — fresh fetch had no instrument keys")
+        grid = cached
+
+    if monitor and _chain_grid_has_keys(grid):
+        from app.infrastructure.upstox.market_data import normalize_instrument_key
+
+        for section in ("below_spot", "above_spot"):
+            for row in grid.get(section, []):
+                for leg_key in ("ce", "pe"):
+                    leg = row.get(leg_key)
+                    if not leg or not leg.get("instrument_key"):
+                        continue
+                    norm = normalize_instrument_key(leg["instrument_key"])
+                    live = monitor._live_ltps.get(norm)
+                    if live is not None and live > 0:
+                        leg["premium"] = float(live)
+
+        try:
+            monitor.apply_chain_grid(grid, spot)
+        except Exception:
+            logger.debug("Option chain WS subscribe from grid skipped", exc_info=True)
+    elif monitor and not _chain_grid_has_keys(grid):
+        # Kick a background warm so the next poll can go live.
+        if not getattr(monitor, "_chain_warm_task", None) or monitor._chain_warm_task.done():
+            monitor._chain_warm_task = asyncio.create_task(monitor.warm_option_chain(depth=depth))
+
+    return OptionChainGridResponse(**grid)
 
 
 async def resolve_market_overview() -> MarketOverviewResponse | None:
@@ -268,13 +402,10 @@ async def get_chart(
     services = create_services()
     repo = CandleRepository(session)
     candle_service = CandleService(repo, services["market_data"])
+    sync = CandleSyncService(repo, services["market_data"])
+    await sync.ensure_synced()
+    await session.commit()
     chart = await candle_service.get_chart_split(symbol, timeframe)
-
-    if not chart.historical and not chart.live:
-        sync = CandleSyncService(repo, services["market_data"])
-        await sync.ensure_synced()
-        await session.commit()
-        chart = await candle_service.get_chart_split(symbol, timeframe)
 
     _activate_chart(timeframe, chart)
 
@@ -311,13 +442,10 @@ async def get_candles(
     services = create_services()
     repo = CandleRepository(session)
     candle_service = CandleService(repo, services["market_data"])
+    sync = CandleSyncService(repo, services["market_data"])
+    await sync.ensure_synced()
+    await session.commit()
     chart = await candle_service.get_chart_split(symbol, timeframe)
-
-    if not chart.historical:
-        sync = CandleSyncService(repo, services["market_data"])
-        await sync.ensure_synced()
-        await session.commit()
-        chart = await candle_service.get_chart_split(symbol, timeframe)
 
     return {
         "timeframe": chart.timeframe,

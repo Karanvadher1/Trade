@@ -3,6 +3,7 @@ import type {
   ChartSignalOverlay,
   PositionItem,
   TradeExecution,
+  BuyChecklistItem,
 } from "@/types";
 
 export type ActionItemType =
@@ -31,6 +32,7 @@ export interface SignalActionItem extends ActionItemBase {
   currentLtp: number | null;
   breakoutLabel: string;
   breakoutTitle: string;
+  buyChecklist?: BuyChecklistItem[];
 }
 
 export interface InPositionActionItem extends ActionItemBase {
@@ -42,6 +44,8 @@ export interface InPositionActionItem extends ActionItemBase {
   quantity: number;
   unrealizedPnl: number | null;
   suggestedTarget: number;
+  /** When the long was purchased (buy fill time). */
+  purchasedAt: string | null;
 }
 
 export interface PendingOrderActionItem extends ActionItemBase {
@@ -62,6 +66,8 @@ export interface BrokerPositionActionItem extends ActionItemBase {
   currentLtp: number | null;
   quantity: number;
   unrealizedPnl: number | null;
+  /** When the long was purchased (linked buy fill time when known). */
+  purchasedAt: string | null;
 }
 
 export type ActionItem =

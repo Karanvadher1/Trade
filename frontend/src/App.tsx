@@ -1,9 +1,12 @@
 import { BrowserRouter, Routes, Route, NavLink, Navigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { LayoutDashboard, Settings, BarChart3 } from "lucide-react";
+import { LayoutDashboard, Settings, BarChart3, ScanSearch, Bookmark } from "lucide-react";
 import { Dashboard } from "@/pages/Dashboard";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { ChartPage } from "@/pages/ChartPage";
+import { ChartPatternsPage } from "@/pages/ChartPatternsPage";
+import { EquityStockDetailPage } from "@/pages/EquityStockDetailPage";
+import { WishlistsPage } from "@/pages/WishlistsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { AuthStatus } from "@/components/dashboard/AuthStatus";
 import { TradingModeToggle } from "@/components/dashboard/TradingModeToggle";
@@ -18,7 +21,9 @@ const queryClient = new QueryClient({
       retry: 1,
       staleTime: 5_000,
       gcTime: 5 * 60_000,
-      refetchOnWindowFocus: true,
+      // Native/OS select popups blur the window on some Linux browsers; a focus
+      // refetch re-renders the page and snaps the menu shut mid-click.
+      refetchOnWindowFocus: false,
       refetchOnReconnect: true,
     },
   },
@@ -28,11 +33,13 @@ function Layout({ children }: { children: React.ReactNode }) {
   const navItems = [
     { to: "/", icon: LayoutDashboard, label: "Dashboard" },
     { to: "/chart", icon: BarChart3, label: "Chart" },
+    { to: "/chart-patterns", icon: ScanSearch, label: "Chart Patterns" },
+    { to: "/wishlists", icon: Bookmark, label: "Wishlists" },
     { to: "/settings", icon: Settings, label: "Settings" },
   ];
 
   return (
-    <div className="min-h-screen flex">
+    <div className="h-screen flex overflow-hidden">
       <aside className="w-56 border-r border-border bg-card p-4 flex flex-col shrink-0">
         <div className="mb-8">
           <h2 className="font-bold text-lg">Trade Alert</h2>
@@ -51,13 +58,13 @@ function Layout({ children }: { children: React.ReactNode }) {
                 )
               }
             >
-              <Icon className="h-4 w-4" />
-              {label}
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="leading-tight">{label}</span>
             </NavLink>
           ))}
         </nav>
       </aside>
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
         <header className="h-12 shrink-0 border-b border-border bg-card/80 backdrop-blur-sm px-4 flex items-center justify-between gap-2">
           <TradingModeToggle />
           <div className="flex items-center gap-2">
@@ -65,7 +72,7 @@ function Layout({ children }: { children: React.ReactNode }) {
             <AuthStatus />
           </div>
         </header>
-        <main className="flex-1 overflow-auto">{children}</main>
+        <main className="flex-1 min-h-0 overflow-auto">{children}</main>
       </div>
     </div>
   );
@@ -103,6 +110,31 @@ export default function App() {
                 </RequireAuth>
               }
             />
+            <Route
+              path="/chart-patterns"
+              element={
+                <RequireAuth>
+                  <ChartPatternsPage />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/chart-patterns/stocks/:equityId"
+              element={
+                <RequireAuth>
+                  <EquityStockDetailPage />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/wishlists"
+              element={
+                <RequireAuth>
+                  <WishlistsPage />
+                </RequireAuth>
+              }
+            />
+            <Route path="/consolidation" element={<Navigate to="/chart-patterns" replace />} />
             <Route path="*" element={<Navigate to="/login" replace />} />
           </Routes>
         </Layout>

@@ -3,7 +3,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/api/client";
-import { refreshTradingDataAfterOrder } from "@/lib/refetchTradingData";
+import { refreshTradingDataAfterOrder } from "@/live";
+import { dismissAvailableTradeKeys } from "@/lib/dismissedTrades";
 import { validateSellPrice } from "@/lib/tradeUtils";
 import { cn, formatCurrency, formatNumber } from "@/lib/utils";
 import type { OrderSide, PlaceOrderConfig } from "./placeOrderTypes";
@@ -105,21 +106,40 @@ export function PlaceOrderDialog({ config, open, onClose, canPlaceOrders }: Prop
       throw new Error("Unsupported order source");
     },
     onSuccess: async () => {
-      try {
-        await api.syncOrders();
-      } catch {
-        // Placement already synced server-side; rate limit on extra sync is fine
+      if (config?.defaultSide === "buy") {
+        if (config.source.kind === "signal") {
+          dismissAvailableTradeKeys({
+            signalId: config.source.signalId,
+            setupId: config.source.setup?.id,
+            direction: config.direction,
+            timeframe: config.source.signal?.timeframe,
+            optionSymbol:
+              config.symbol || config.source.signal?.option_symbol || undefined,
+            breakoutAt:
+              config.source.setup?.breakout_at ??
+              config.source.signal?.triggered_at ??
+              config.source.setup?.confirmed_at ??
+              config.source.setup?.detected_at,
+            setupHigh: config.source.setup?.setup_high,
+            setupLow: config.source.setup?.setup_low,
+          });
+        } else if (config.source.kind === "breakout") {
+          dismissAvailableTradeKeys({
+            setupId: config.source.setupId,
+            direction: config.direction,
+            timeframe: config.source.timeframe,
+            optionSymbol: config.source.optionSymbol ?? config.symbol,
+          });
+        }
       }
+      // Don't block the UI on broker sync — placement already ran server-side.
+      void api.syncOrders().catch(() => undefined);
       await refreshTradingDataAfterOrder(queryClient);
       onClose();
     },
     onError: async (err: Error) => {
       setError(err.message);
-      try {
-        await api.syncOrders();
-      } catch {
-        // Best-effort — show any checkpointed/failed row in Orders
-      }
+      void api.syncOrders().catch(() => undefined);
       await refreshTradingDataAfterOrder(queryClient);
     },
     retry: false,
@@ -220,8 +240,10 @@ export function PlaceOrderDialog({ config, open, onClose, canPlaceOrders }: Prop
           />
           <span className="text-[11px]">
             {priceType === "market"
-              ? "Market order — enter a price above to switch to limit"
-              : `Limit @ ${formatCurrency(Number(limitPrice))}`}
+              ? "Market — fills immediately at best available (leave empty for fastest buy)"
+              : side === "buy"
+                ? `Limit @ ${formatCurrency(Number(limitPrice))} — if LTP is already ≤ this, we send MARKET for instant fill`
+                : `Limit @ ${formatCurrency(Number(limitPrice))}`}
             {side === "sell" &&
               config.suggestedSellPrice != null &&
               !limitPrice && (

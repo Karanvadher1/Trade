@@ -28,6 +28,22 @@ class TestOptionSelector:
         strike = self.selector.select_pe(Decimal("25100"), depth=2)
         assert strike == Decimal("25200")
 
+    def test_select_ce_otm_depth_1(self):
+        strike = self.selector.select_ce_otm(Decimal("24152"), depth=1)
+        assert strike == Decimal("24200")
+
+    def test_select_pe_otm_depth_1(self):
+        strike = self.selector.select_pe_otm(Decimal("24152"), depth=1)
+        assert strike == Decimal("24150")
+
+    def test_select_ce_otm_depth_4(self):
+        strike = self.selector.select_ce_otm(Decimal("24152"), depth=4)
+        assert strike == Decimal("24350")
+
+    def test_select_pe_otm_depth_4(self):
+        strike = self.selector.select_pe_otm(Decimal("24152"), depth=4)
+        assert strike == Decimal("24000")
+
     def test_build_option_symbol(self):
         symbol = self.selector.build_option_symbol("25JUN", Decimal("25050"), "CE")
         assert symbol == "NIFTY25JUN25050CE"

@@ -25,8 +25,8 @@ export function AuthStatus() {
   const { data: auth } = useQuery({
     queryKey: ["auth-status"],
     queryFn: fetchAuthStatus,
-    staleTime: 0,
-    refetchInterval: 60000,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
   });
 
   if (!auth) return null;

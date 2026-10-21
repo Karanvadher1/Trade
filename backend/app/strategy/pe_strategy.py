@@ -12,12 +12,23 @@ class PESetupDetector(ISetupDetector):
         self._analyzer = analyzer or CandleAnalyzer()
 
     def detect_setup(self, candles: list[Candle], symbol: str, timeframe: str) -> SetupResult:
+        # NIFTY PE: green consolidation → break below.
+        # PE *premium* (long put): same as CE premium — red run → break above.
+        asset_type = AssetType.NIFTY if symbol == "NIFTY" else AssetType.OPTION
+        if asset_type == AssetType.OPTION:
+            return self._analyzer.detect_red_setup(
+                candles=candles,
+                symbol=symbol,
+                timeframe=timeframe,
+                direction=Direction.PE,
+                asset_type=AssetType.OPTION,
+            )
         return self._analyzer.detect_green_setup(
             candles=candles,
             symbol=symbol,
             timeframe=timeframe,
             direction=Direction.PE,
-            asset_type=AssetType.NIFTY if symbol == "NIFTY" else AssetType.OPTION,
+            asset_type=AssetType.NIFTY,
         )
 
 
@@ -28,4 +39,6 @@ class PEConfirmationChecker(IConfirmationChecker):
         self._analyzer = analyzer or CandleAnalyzer()
 
     def check_breakout(self, candle: Candle, setup: TradeSetup) -> ConfirmationResult:
+        if setup.asset_type == AssetType.OPTION:
+            return self._analyzer.check_ce_breakout(candle, setup)
         return self._analyzer.check_pe_breakout(candle, setup)

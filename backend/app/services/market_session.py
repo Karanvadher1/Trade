@@ -63,6 +63,18 @@ def is_market_open_now() -> bool:
     return open_t <= now.time() <= close_t
 
 
+def is_trading_window_open() -> bool:
+    """True when option buys are allowed (default 09:30–15:00 IST, weekdays)."""
+    settings = get_settings()
+    tz = ZoneInfo(settings.timezone)
+    now = datetime.now(tz)
+    if not _is_weekday(now.date()):
+        return False
+    start_t = _parse_time(settings.trade_start_time)
+    end_t = _parse_time(settings.trade_end_time)
+    return start_t <= now.time() <= end_t
+
+
 def get_dual_chart_sessions() -> DualChartSessions:
     """
     Pair of sessions for the combined chart:

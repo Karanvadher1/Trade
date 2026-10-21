@@ -189,3 +189,194 @@ class TestLatestCandleGroundedSetups:
         assert len(result) == 1
         assert result[0].setup_high == Decimal("109")
         assert result[0].setup_low == Decimal("94")
+
+
+class TestOptionDirectionFromSymbol:
+    def test_spaced_and_compact(self):
+        from app.services.setup_scanner import option_direction_from_symbol
+
+        assert option_direction_from_symbol("NIFTY 23650 CE 08 SEP 26") == Direction.CE
+        assert option_direction_from_symbol("NIFTY 23700 PE 08 SEP 26") == Direction.PE
+        assert option_direction_from_symbol("NIFTY26SEP23650CE") == Direction.CE
+        assert option_direction_from_symbol("NIFTY26SEP23700PE") == Direction.PE
+
+
+class TestScanOptionSetupsDirection:
+    def test_ce_option_candles_never_emit_pe_setup(self):
+        from app.services.setup_scanner import scan_option_setups_from_candles
+
+        base = datetime(2026, 9, 8, 4, 0, 0)
+        symbol = "NIFTY 23650 CE 08 SEP 26"
+        candles = [
+            Candle(
+                symbol=symbol,
+                timeframe="1m",
+                timestamp=base + timedelta(minutes=i),
+                open=Decimal(str(o)),
+                high=Decimal(str(h)),
+                low=Decimal(str(l)),
+                close=Decimal(str(c)),
+                volume=1000,
+            )
+            for i, (o, h, l, c) in enumerate(
+                [
+                    (100, 101, 94, 95),
+                    (95, 96, 89, 90),
+                    (90, 91, 84, 85),
+                    (85, 111, 84, 110),
+                ]
+            )
+        ]
+
+        found = scan_option_setups_from_candles(
+            candles,
+            "1m",
+            symbol=symbol,
+            instrument_key="NSE_FO|42625",
+        )
+        assert all(s.direction == Direction.CE for s in found)
+
+    def test_pe_option_rising_premium_confirms_as_pe(self):
+        """Long PE: red premium run → break above, labeled PE (not NIFTY PE down)."""
+        from app.services.setup_scanner import scan_option_setups_from_candles
+
+        base = datetime(2026, 9, 8, 4, 0, 0)
+        symbol = "NIFTY 23700 PE 08 SEP 26"
+        candles = [
+            Candle(
+                symbol=symbol,
+                timeframe="1m",
+                timestamp=base + timedelta(minutes=i),
+                open=Decimal(str(o)),
+                high=Decimal(str(h)),
+                low=Decimal(str(l)),
+                close=Decimal(str(c)),
+                volume=1000,
+            )
+            for i, (o, h, l, c) in enumerate(
+                [
+                    (100, 101, 94, 95),
+                    (95, 96, 89, 90),
+                    (90, 91, 84, 85),
+                    (85, 111, 84, 110),
+                ]
+            )
+        ]
+
+        found = scan_option_setups_from_candles(
+            candles,
+            "1m",
+            symbol=symbol,
+            instrument_key="NSE_FO|42626",
+        )
+        assert len(found) >= 1
+        assert all(s.direction == Direction.PE for s in found)
+        assert all(s.asset_type == AssetType.OPTION for s in found)
+        assert found[0].setup_high == Decimal("101")
+        assert found[0].confirmed_at is not None
+
+    def test_pe_nifty_pairs_with_rising_pe_premium(self):
+        from app.services.auto_buy_checklist import build_auto_buy_checklist
+        from app.services.setup_scanner import scan_option_setups_from_candles
+
+        now = datetime(2026, 9, 8, 5, 0, 0)
+        nifty = TradeSetup(
+            direction=Direction.PE,
+            asset_type=AssetType.NIFTY,
+            symbol="NIFTY",
+            timeframe="1m",
+            setup_high=Decimal("23700"),
+            setup_low=Decimal("23650"),
+            candle_count=3,
+            status=SetupStatus.CONFIRMED,
+            confirmed_at=now,
+        )
+        base = now - timedelta(minutes=4)
+        symbol = "NIFTY 23700 PE 08 SEP 26"
+        candles = [
+            Candle(
+                symbol=symbol,
+                timeframe="1m",
+                timestamp=base + timedelta(minutes=i),
+                open=Decimal(str(o)),
+                high=Decimal(str(h)),
+                low=Decimal(str(l)),
+                close=Decimal(str(c)),
+                volume=1000,
+            )
+            for i, (o, h, l, c) in enumerate(
+                [
+                    (100, 101, 94, 95),
+                    (95, 96, 89, 90),
+                    (90, 91, 84, 85),
+                    (85, 111, 84, 110),
+                ]
+            )
+        ]
+        options = scan_option_setups_from_candles(
+            candles, "1m", symbol=symbol, instrument_key="NSE_FO|x"
+        )
+        checklist = build_auto_buy_checklist(
+            nifty_setup=nifty,
+            option_setups=options,
+            signal=None,
+            sr_levels=[],
+            has_open_position=False,
+        )
+        by_id = {row["id"]: row for row in checklist}
+        assert by_id["nifty_breakout"]["done"] is True
+        assert by_id["option_breakout"]["done"] is True
+
+
+class TestNiftyStrictConsecutiveNoDoji:
+    def test_scan_rejects_two_greens_before_pe_break(self):
+        from app.services.setup_scanner import scan_session_confirmed_setups
+
+        base = datetime(2026, 9, 17, 9, 0, 0)
+        candles = [
+            make_candle(base, 100, 105),
+            make_candle(base + timedelta(minutes=3), 105, 110),
+            make_candle(base + timedelta(minutes=6), 110, 100),
+            make_candle(base + timedelta(minutes=9), 100, 90, low=89),
+        ]
+        assert scan_session_confirmed_setups(candles, "3m", directions=(Direction.PE,)) == []
+
+    def test_scan_accepts_three_greens_then_pe_break(self):
+        from app.services.setup_scanner import scan_session_confirmed_setups
+
+        base = datetime(2026, 9, 17, 9, 0, 0)
+        candles = [
+            make_candle(base, 100, 105, high=106, low=99),
+            make_candle(base + timedelta(minutes=3), 105, 110, high=111, low=104),
+            make_candle(base + timedelta(minutes=6), 110, 115, high=116, low=109),
+            make_candle(base + timedelta(minutes=9), 115, 98, high=116, low=97),
+        ]
+        found = scan_session_confirmed_setups(candles, "3m", directions=(Direction.PE,))
+        assert len(found) == 1
+        assert found[0].candle_count == 3
+
+    def test_scan_accepts_tiny_red_doji_as_nifty_ce_third(self):
+        from app.services.setup_scanner import scan_session_confirmed_setups
+
+        base = datetime(2026, 9, 17, 9, 0, 0)
+        candles = [
+            make_candle(base, 100, 95, high=102, low=94),
+            make_candle(base + timedelta(minutes=3), 95, 90, high=96, low=89),
+            make_candle(base + timedelta(minutes=6), 90, 89.5, high=100, low=80),
+            make_candle(base + timedelta(minutes=9), 89.5, 110, high=111, low=89),
+        ]
+        found = scan_session_confirmed_setups(candles, "3m", directions=(Direction.CE,))
+        assert len(found) == 1
+        assert found[0].candle_count == 3
+
+    def test_scan_rejects_green_doji_in_nifty_ce_run(self):
+        from app.services.setup_scanner import scan_session_confirmed_setups
+
+        base = datetime(2026, 9, 17, 9, 0, 0)
+        candles = [
+            make_candle(base, 100, 95, high=102, low=94),
+            make_candle(base + timedelta(minutes=3), 95, 90, high=96, low=89),
+            make_candle(base + timedelta(minutes=6), 90, 90.5, high=100, low=80),  # green doji
+            make_candle(base + timedelta(minutes=9), 90.5, 110, high=111, low=89),
+        ]
+        assert scan_session_confirmed_setups(candles, "3m", directions=(Direction.CE,)) == []

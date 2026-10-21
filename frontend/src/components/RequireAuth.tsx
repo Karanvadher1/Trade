@@ -20,15 +20,20 @@ function isAppAccessAllowed(
 
 export function RequireAuth({ children }: { children: React.ReactNode }) {
   const location = useLocation();
-  const { data, isLoading, isFetching } = useQuery({
+  // select → primitive so background auth refetches don't re-render page children
+  // (re-renders close native <select> menus).
+  const { data: allowed, isLoading } = useQuery({
     queryKey: ["auth-status"],
     queryFn: fetchAuthStatus,
     retry: false,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchOnMount: "always",
+    select: isAppAccessAllowed,
   });
 
-  if (isLoading || isFetching) {
+  // Only block on the initial load. Background refetches must NOT unmount children —
+  // that destroyed the chart and reset zoom every ~60s (AuthStatus refetchInterval).
+  if (isLoading) {
     return (
       <div className="flex min-h-[50vh] items-center justify-center text-muted-foreground text-sm">
         Checking authentication…
@@ -36,7 +41,7 @@ export function RequireAuth({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!isAppAccessAllowed(data)) {
+  if (!allowed) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   }
 

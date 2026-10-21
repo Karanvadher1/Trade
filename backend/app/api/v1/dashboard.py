@@ -8,6 +8,7 @@ from app.api.v1.market import get_market_overview, resolve_market_overview
 from app.api.v1.orders import _list_execution_items, _list_position_items
 from app.api.v1.schemas import (
     AccountDayResponse,
+    ChartOverlayResponse,
     DashboardSummaryResponse,
     DashboardTodayStats,
     ExecutionListItem,
@@ -30,9 +31,57 @@ def _today_stats(executions: list[ExecutionListItem]) -> DashboardTodayStats:
     today_rows = [e for e in executions if is_today_ist(e.executed_at)]
     completed = sum(1 for e in today_rows if e.status == "completed")
     cancelled = sum(1 for e in today_rows if e.status == "cancelled")
-    pnl_values = [e.pnl for e in today_rows if e.pnl is not None]
-    pnl = sum(pnl_values) if pnl_values else None
+    pnl = _today_realized_pnl(executions)
     return DashboardTodayStats(completed=completed, cancelled=cancelled, pnl=pnl)
+
+
+def _today_realized_pnl(executions: list[ExecutionListItem]) -> float | None:
+    """Sum today's closed round-trip PnL from fill prices (not planned target)."""
+    from app.services.trading_day import is_today_ist
+
+    sells_by_parent: dict[str, ExecutionListItem] = {}
+    for row in executions:
+        if (
+            row.order_type == "sell"
+            and row.status == "completed"
+            and row.parent_execution_id
+        ):
+            sells_by_parent[str(row.parent_execution_id)] = row
+
+    pnls: list[float] = []
+    for buy in executions:
+        if buy.parent_execution_id:
+            continue
+        if str(buy.id).endswith(":sell"):
+            continue
+
+        sell = sells_by_parent.get(str(buy.id))
+        buy_price: float | None
+        sell_price: float | None
+        qty = int(buy.quantity or 0)
+        close_at = buy.executed_at
+
+        if sell is not None:
+            buy_price = buy.entry_price if buy.entry_price is not None else buy.price
+            sell_price = sell.price
+            close_at = sell.executed_at
+        elif buy.order_type == "sell" and buy.entry_price is not None:
+            # Legacy single-row round trip
+            buy_price = buy.entry_price
+            sell_price = buy.price
+        else:
+            # Open buy or incomplete — do not use stored target-based pnl
+            continue
+
+        if not is_today_ist(close_at):
+            continue
+        if buy_price is None or sell_price is None or qty == 0:
+            if buy.pnl is not None:
+                pnls.append(float(buy.pnl))
+            continue
+        pnls.append((float(sell_price) - float(buy_price)) * qty)
+
+    return sum(pnls) if pnls else None
 
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
@@ -46,11 +95,27 @@ async def get_dashboard_summary(
 
     authenticated = await ensure_upstox_token(session)
 
-    overlay = await get_chart_overlay(session)
+    overlay = None
+    try:
+        overlay = await get_chart_overlay(session)
+    except Exception as exc:
+        logger.warning("Dashboard overlay failed: %s", exc)
+        from app.api.v1.trade_helpers import target_points as default_target_points
+
+        overlay = ChartOverlayResponse(
+            timeframe="3m",
+            target_points=float(default_target_points()),
+            setups=[],
+            signals=[],
+        )
     timeframe = overlay.timeframe or "3m"
     target_points = overlay.target_points
 
-    executions = await _list_execution_items(session, attach_ltps=False)
+    try:
+        executions = await _list_execution_items(session, attach_ltps=False)
+    except Exception as exc:
+        logger.warning("Dashboard executions list failed: %s", exc)
+        executions = []
 
     from app.app_state import get_app_state
 

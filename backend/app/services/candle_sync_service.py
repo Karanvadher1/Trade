@@ -17,7 +17,6 @@ from app.services.candle_service import (
     BASE_TIMEFRAME,
     CandleService,
     filter_session_candles,
-    generate_session_candles,
 )
 from app.services.market_session import (
     bucket_index_from_display,
@@ -81,22 +80,15 @@ class CandleSyncService:
             )
 
         if not raw:
+            # Never invent OHLC when the broker is silent — mock upserts corrupt
+            # real NIFTY history (and mid-session gap fills). Caller can retry.
             logger.warning(
-                "No 1m historical data for %s (%s → %s); using mock",
+                "No 1m historical data for %s (%s → %s); skipping mock fill",
                 self._symbol,
                 from_date,
                 to_date,
             )
-            prev_rows = generate_session_candles(
-                self._symbol, BASE_TIMEFRAME, dual.previous, full_day=True
-            )
-            today_rows = generate_session_candles(
-                self._symbol,
-                BASE_TIMEFRAME,
-                dual.current,
-                full_day=not dual.market_open,
-            )
-            return prev_rows, today_rows
+            return [], []
 
         labeled = [self._label(c) for c in raw]
         prev_rows = filter_session_candles(labeled, dual.previous)
@@ -112,16 +104,10 @@ class CandleSyncService:
                     [self._label(c) for c in intraday], dual.current
                 )
 
-        if not prev_rows:
-            prev_rows = generate_session_candles(
-                self._symbol, BASE_TIMEFRAME, dual.previous, full_day=True
-            )
-        if not today_rows:
-            today_rows = generate_session_candles(
+        if not prev_rows and not today_rows:
+            logger.warning(
+                "Broker returned candles but none matched dual sessions for %s",
                 self._symbol,
-                BASE_TIMEFRAME,
-                dual.current,
-                full_day=not dual.market_open,
             )
 
         logger.info(
@@ -185,6 +171,88 @@ class CandleSyncService:
     async def ensure_synced(self) -> None:
         if await self._repo.count_candles(self._symbol, BASE_TIMEFRAME) == 0:
             await self.sync_dual_session_1m()
+            return
+
+        dual = get_dual_chart_sessions()
+        prev_rows = await self._repo.get_closed_for_session(
+            self._symbol, BASE_TIMEFRAME, dual.previous
+        )
+        if not prev_rows:
+            broker_prev, _ = await self._fetch_1m_historical_range()
+            for candle in broker_prev:
+                await self._repo.upsert_candle(candle, is_closed=True)
+            if broker_prev:
+                logger.info(
+                    "Backfilled %d previous-session 1m candles for %s",
+                    len(broker_prev),
+                    self._symbol,
+                )
+
+        # Heal mid-session holes (downtime / missed rolls) from broker.
+        await self.backfill_missing_1m_from_broker()
+
+    async def backfill_missing_1m_from_broker(
+        self,
+        *,
+        broker_lookup: dict[datetime, Candle] | None = None,
+    ) -> int:
+        """
+        Upsert any broker 1m bars that are missing from DB for yesterday+today.
+
+        Live ticks only write the current forming minute; after downtime the
+        intervening minutes never land unless we pull them from Upstox.
+        """
+        lookup = (
+            broker_lookup
+            if broker_lookup is not None
+            else await self._load_broker_1m_lookup()
+        )
+        if not lookup:
+            logger.warning("Backfill skipped — no broker 1m rows for %s", self._symbol)
+            return 0
+
+        dual = get_dual_chart_sessions()
+        existing: set[datetime] = set()
+        for sess in (dual.previous, dual.current):
+            for row in await self._repo.get_closed_for_session(
+                self._symbol, BASE_TIMEFRAME, sess
+            ):
+                existing.add(self._normalize_ts(row.timestamp))
+        forming = await self._repo.get_forming_candle(self._symbol, BASE_TIMEFRAME)
+        if forming:
+            existing.add(self._normalize_ts(forming.timestamp))
+
+        forming_bucket: datetime | None = None
+        if dual.market_open:
+            forming_bucket = self._normalize_ts(
+                current_forming_bucket(dual.current, 1)[0]
+            )
+
+        # Restrict inserts to dual-session minutes (ignore stray broker keys).
+        session_keys: set[datetime] = set()
+        for sess in (dual.previous, dual.current):
+            for c in filter_session_candles(list(lookup.values()), sess):
+                session_keys.add(self._normalize_ts(c.timestamp))
+
+        filled = 0
+        for key in sorted(session_keys):
+            if key in existing:
+                continue
+            if forming_bucket is not None and key >= forming_bucket:
+                continue
+            broker = lookup.get(key)
+            if not broker:
+                continue
+            await self._repo.upsert_candle(self._ensure_wicks(broker), is_closed=True)
+            filled += 1
+
+        if filled:
+            logger.info(
+                "Backfilled %d missing 1m candles for %s from broker",
+                filled,
+                self._symbol,
+            )
+        return filled
 
     def is_period_complete(self, forming: Candle) -> bool:
         dual = get_dual_chart_sessions()
@@ -296,13 +364,17 @@ class CandleSyncService:
                 candle.low,
                 candle.close,
             )
+
+        # Also insert any mid-session holes (not only rewrite last N).
+        filled = await self.backfill_missing_1m_from_broker(broker_lookup=lookup)
         logger.info(
-            "Broker reconcile %s: updated %d/%d recent closed candles",
+            "Broker reconcile %s: updated %d/%d recent closed, backfilled %d missing",
             self._symbol,
             updated,
             len(last_closed),
+            filled,
         )
-        return updated
+        return updated + filled
 
     async def finalize_completed_candle_from_broker(
         self,
@@ -433,6 +505,20 @@ class CandleSyncService:
         completed = await self.finalize_completed_candle_from_broker(
             completed_ts, fallback=forming, broker_lookup=broker_lookup
         )
+
+        # Downtime / missed ticks: forming can jump multiple minutes — save the gap.
+        gap_minutes = int((new_bucket_ts - completed_ts).total_seconds() // 60)
+        if gap_minutes > 1 and broker_lookup:
+            filled = await self.backfill_missing_1m_from_broker(
+                broker_lookup=broker_lookup
+            )
+            if filled:
+                logger.info(
+                    "Period roll gap %s: %d min jump, backfilled %d 1m bars",
+                    self._symbol,
+                    gap_minutes,
+                    filled,
+                )
 
         await self._repo.delete_forming(self._symbol, BASE_TIMEFRAME)
         if minute_ohlc and minute_ohlc_matches_forming(minute_ohlc, new_bucket_ts):

@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { refetchTradingData } from "@/live/refetchTrading";
+import { dismissAvailableTradeKeys } from "@/lib/dismissedTrades";
 import { useMarketStore } from "@/stores/marketStore";
 import type { AlertPayload } from "@/types";
 
@@ -13,10 +14,61 @@ function isSystemBuyEvent(data: Record<string, unknown>): boolean {
   const origin = String(data.trade_origin ?? "").toLowerCase();
   if (origin !== "system") return false;
   const orderType = String(data.order_type ?? "buy").toLowerCase();
-  if (orderType === "sell") return false;
+  if (orderType === "sell" || orderType.includes("sell")) return false;
+  const status = String(data.status ?? "").toLowerCase();
+  if (
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "canceled" ||
+    status === "rejected" ||
+    status === "submitting"
+  ) {
+    return false;
+  }
   const phase = String(data.phase ?? "").toLowerCase();
-  if (phase.includes("sell") || phase.includes("exit")) return false;
+  if (
+    phase.includes("sell") ||
+    phase.includes("exit") ||
+    phase === "failed" ||
+    phase === "submitting"
+  ) {
+    return false;
+  }
   return true;
+}
+
+function isBuyPlacementEvent(data: Record<string, unknown>): boolean {
+  const orderType = String(data.order_type ?? "buy").toLowerCase();
+  if (orderType === "sell" || orderType.includes("sell")) return false;
+  const status = String(data.status ?? "").toLowerCase();
+  if (
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "canceled" ||
+    status === "rejected"
+  ) {
+    return false;
+  }
+  const phase = String(data.phase ?? "").toLowerCase();
+  if (phase.includes("sell") || phase.includes("exit") || phase === "failed") {
+    return false;
+  }
+  return Boolean(data.signal_id);
+}
+
+/** Remove the available-trade card as soon as a buy is placed. */
+function dismissBoughtTrade(data: Record<string, unknown>) {
+  const signalId = data.signal_id != null ? String(data.signal_id) : "";
+  if (!signalId) return;
+  dismissAvailableTradeKeys({
+    signalId,
+    direction: data.direction != null ? String(data.direction) : undefined,
+    timeframe: data.timeframe != null ? String(data.timeframe) : undefined,
+    optionSymbol:
+      data.option_symbol != null ? String(data.option_symbol) : undefined,
+    breakoutAt:
+      data.triggered_at != null ? String(data.triggered_at) : undefined,
+  });
 }
 
 function systemBuyAlert(data: Record<string, unknown>): AlertPayload {
@@ -55,13 +107,20 @@ export function useTradingAlertsWS() {
       });
       refetchTradingData(queryClient);
     } else if (msg.event === "order_executed") {
+      if (isBuyPlacementEvent(msg.data ?? {})) {
+        dismissBoughtTrade(msg.data ?? {});
+      }
       refetchTradingData(queryClient);
       if (isSystemBuyEvent(msg.data ?? {})) {
         setActiveAlert(systemBuyAlert(msg.data ?? {}));
       }
+    } else if (msg.event === "order_update") {
+      if (isBuyPlacementEvent(msg.data ?? {})) {
+        dismissBoughtTrade(msg.data ?? {});
+      }
+      refetchTradingData(queryClient);
     } else if (
       msg.event === "breakout_confirmed" ||
-      msg.event === "order_update" ||
       msg.event === "portfolio_update"
     ) {
       refetchTradingData(queryClient);

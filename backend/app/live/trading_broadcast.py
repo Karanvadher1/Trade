@@ -22,7 +22,7 @@ async def broadcast_order_executed(data: dict[str, Any]) -> None:
 
 
 async def broadcast_order_update(data: dict[str, Any]) -> None:
-    await broadcast_order_executed(data)
+    # Sync/LTP polls must not re-fire order_executed (that drives the buy toast).
     await broadcast_trading_ws("order_update", data)
 
 

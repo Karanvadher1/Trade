@@ -1,4 +1,5 @@
 from datetime import time
+from unittest.mock import patch
 
 import pytest
 
@@ -33,8 +34,9 @@ class TestRiskManager:
 
     def test_validate_order_raises_on_max_trades(self):
         rm = RiskManagerService(RiskSettings(daily_max_trades=3))
-        with pytest.raises(RiskLimitError):
-            rm.validate_order(today_executions=3, today_pnl=0)
+        with patch("app.services.risk_manager.is_trading_window_open", return_value=True):
+            with pytest.raises(RiskLimitError):
+                rm.validate_order(today_executions=3, today_pnl=0)
 
     def test_reset_daily(self):
         rm = RiskManagerService()

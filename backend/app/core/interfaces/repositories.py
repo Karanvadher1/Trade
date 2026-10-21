@@ -93,6 +93,22 @@ class ITradeSignalRepository(ABC):
     @abstractmethod
     async def has_buy_for_nifty_setup(self, nifty_setup_id: UUID) -> bool: ...
 
+    async def has_buy_for_signal(self, signal_id: UUID) -> bool: ...
+
+    async def has_buy_for_instrument_today(self, instrument_key: str) -> bool: ...
+
+    async def has_buy_for_equivalent_nifty_setup(
+        self,
+        direction,
+        timeframe: str,
+        setup_high,
+        setup_low,
+        *,
+        confirmed_at=None,
+    ) -> bool:
+        """Block same breakout event (direction + confirmed time), not a later retest."""
+        return False
+
     @abstractmethod
     async def has_pending_buy_for_signal(self, signal_id: UUID) -> bool: ...
 
@@ -111,6 +127,11 @@ class ISupportResistanceRepository(ABC):
 
     @abstractmethod
     async def get_levels(self, symbol: str) -> list[SupportResistanceLevel]: ...
+
+    async def get_levels_as_of(
+        self, symbol: str, as_of, *, scope: str | None = None
+    ) -> list[SupportResistanceLevel]:
+        return await self.get_levels(symbol)
 
 
 class IAuditLogRepository(ABC):

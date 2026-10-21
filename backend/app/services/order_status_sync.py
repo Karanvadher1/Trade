@@ -434,8 +434,39 @@ async def fetch_option_ltp(
     *,
     direction: str | None = None,
 ) -> float | None:
+    """LTP for this exact instrument only.
+
+    Never fall back to a different CE/PE strike by direction — that caused paper
+    stop-losses to fill on another option's premium.
+    """
     if not instrument_key:
         return None
+
+    norm_key = normalize_instrument_key(instrument_key)
+
+    # Live WS/monitor cache first — never wait on REST when ticks are flowing.
+    try:
+        from app.app_state import get_app_state
+
+        state = get_app_state()
+        monitor = state.market_monitor if state else None
+        if monitor:
+            live = monitor._resolve_live_ltp(instrument_key)
+            if live is not None and float(live) > 0:
+                return float(live)
+            for opt in (
+                monitor.strategy_engine._current_ce,
+                monitor.strategy_engine._current_pe,
+            ):
+                if (
+                    opt
+                    and normalize_instrument_key(opt.instrument_key) == norm_key
+                    and opt.premium
+                    and float(opt.premium) > 0
+                ):
+                    return float(opt.premium)
+    except Exception as e:
+        logger.debug("Monitor LTP lookup failed for %s: %s", instrument_key, e)
 
     from app.infrastructure.upstox.rate_limit import is_rate_limited
 
@@ -448,6 +479,7 @@ async def fetch_option_ltp(
         except Exception as e:
             logger.debug("LTP fetch failed for %s: %s", instrument_key, e)
 
+        # Last resort: resolver ITM pair, but only if the key matches exactly.
         try:
             from app.config import get_settings
 
@@ -456,39 +488,16 @@ async def fetch_option_ltp(
             nifty_quotes = await market_data.get_quote([settings.nifty_instrument_key])
             nifty_quote = resolve_quote(nifty_quotes, settings.nifty_instrument_key)
             if nifty_quote:
-                ce, pe = await services["option_resolver"].resolve_itm_options(nifty_quote.ltp)
+                ce, pe = await services["option_resolver"].resolve_itm_options(
+                    nifty_quote.ltp
+                )
                 for opt in (ce, pe):
-                    if normalize_instrument_key(opt.instrument_key) == normalize_instrument_key(
-                        instrument_key
-                    ):
-                        return float(opt.premium)
-                if direction == "CE":
-                    return float(ce.premium)
-                if direction == "PE":
-                    return float(pe.premium)
+                    if normalize_instrument_key(opt.instrument_key) == norm_key:
+                        if opt.premium and float(opt.premium) > 0:
+                            return float(opt.premium)
         except Exception as e:
             logger.debug("ITM LTP fallback failed for %s: %s", instrument_key, e)
 
-    try:
-        from app.app_state import get_app_state
-
-        state = get_app_state()
-        monitor = state.market_monitor if state else None
-        if monitor:
-            # Prefer live tick cache for this exact instrument (open orders / prior ITM).
-            live = monitor._resolve_live_ltp(instrument_key)
-            if live is not None and float(live) > 0:
-                return float(live)
-            norm_key = normalize_instrument_key(instrument_key)
-            for opt in (
-                monitor.strategy_engine._current_ce,
-                monitor.strategy_engine._current_pe,
-            ):
-                if opt and normalize_instrument_key(opt.instrument_key) == norm_key:
-                    if opt.premium and float(opt.premium) > 0:
-                        return float(opt.premium)
-    except Exception as e:
-        logger.debug("Monitor LTP fallback failed for %s: %s", instrument_key, e)
     return None
 
 
@@ -876,31 +885,81 @@ def derive_trade_view(
     return status, order_type
 
 
-def execution_to_list_item(execution: TradeExecutionModel, signal: TradeSignalModel) -> ExecutionListItem:
+def execution_to_list_item(
+    execution: TradeExecutionModel,
+    signal: TradeSignalModel | None,
+    *,
+    nifty_setup_id: str | None = None,
+    nifty_confirmed_at=None,
+) -> ExecutionListItem:
     meta = execution.metadata_ or {}
     leg = meta.get("leg", "buy")
-    entry_price = float(signal.entry_price)
-    if meta.get("entry_avg_price"):
-        entry_price = float(meta["entry_avg_price"])
-    elif meta.get("entry_price"):
-        entry_price = float(meta["entry_price"])
-    elif execution.price and leg != "sell":
-        entry_price = float(execution.price)
     phase = meta.get("phase", PHASE_BUY_PENDING)
     status, order_type, price_type = derive_order_view(execution, meta, phase)
 
-    buy_order_id = meta.get("buy_order_id") or (
-        execution.order_id if leg != "sell" else None
+    signal_entry = float(signal.entry_price) if signal is not None else None
+    signal_option = signal.option_symbol if signal is not None else meta.get("option_symbol")
+    signal_direction = (
+        (
+            signal.direction.value
+            if hasattr(signal.direction, "value")
+            else signal.direction
+        )
+        if signal is not None
+        else meta.get("direction")
     )
-    list_order_id = execution.order_id if leg == "sell" else buy_order_id
-    # Display price: filled average when available; limit/target only while still open.
+    setup_id = nifty_setup_id
+    if setup_id is None and signal is not None and signal.nifty_setup_id:
+        setup_id = str(signal.nifty_setup_id)
+
+    # Table 1 intent vs Table 2 broker fill (metadata mirrors the bridge).
+    intent_price = None
+    if meta.get("entry_price") is not None and leg != "sell":
+        intent_price = float(meta["entry_price"])
+    elif leg == "sell" and meta.get("exit_role") == "sl" and meta.get("trigger_price") is not None:
+        intent_price = float(meta["trigger_price"])
+    elif leg == "sell" and meta.get("target_price") is not None:
+        intent_price = float(meta["target_price"])
+
+    broker_avg = None
     if leg == "sell":
-        fill_px = meta.get("target_avg_price") or meta.get("exit_avg_price")
+        if meta.get("target_avg_price") is not None and float(meta["target_avg_price"]) > 0:
+            broker_avg = float(meta["target_avg_price"])
+        elif meta.get("exit_avg_price") is not None and float(meta["exit_avg_price"]) > 0:
+            broker_avg = float(meta["exit_avg_price"])
+    elif meta.get("entry_avg_price") is not None and float(meta["entry_avg_price"]) > 0:
+        broker_avg = float(meta["entry_avg_price"])
+
+    price_source = "legacy"
+    if broker_avg is not None:
+        price_source = "broker"
+    elif intent_price is not None:
+        price_source = "intent"
+
+    # Positions / completed buys: ONLY broker fill. Pending: intent limit.
+    is_open = status == "open"
+    if leg != "sell":
+        if not is_open and broker_avg is not None:
+            entry_price = broker_avg
+            row_price = broker_avg
+        elif is_open:
+            entry_price = broker_avg
+            row_price = intent_price if intent_price is not None else (
+                float(execution.price) if execution.price else None
+            )
+        else:
+            entry_price = broker_avg or intent_price or (
+                float(execution.price) if execution.price else signal_entry
+            )
+            row_price = entry_price
+    else:
+        entry_price = signal_entry
+        if meta.get("entry_avg_price"):
+            entry_price = float(meta["entry_avg_price"])
         completed = status in ("completed", "filled", "complete")
-        if fill_px is not None and float(fill_px) > 0:
-            row_price = float(fill_px)
+        if broker_avg is not None:
+            row_price = broker_avg
         elif completed and execution.price:
-            # Completed fill — never fall back to intended limit/target.
             row_price = float(execution.price)
         elif not completed and meta.get("exit_role") == "sl" and meta.get("trigger_price") is not None:
             row_price = float(meta["trigger_price"])
@@ -910,24 +969,29 @@ def execution_to_list_item(execution: TradeExecutionModel, signal: TradeSignalMo
             row_price = float(execution.price)
         else:
             row_price = None
-    else:
-        if meta.get("entry_avg_price") is not None and float(meta["entry_avg_price"]) > 0:
-            row_price = float(meta["entry_avg_price"])
-        elif execution.price:
-            row_price = float(execution.price)
-        elif meta.get("entry_price") is not None:
-            row_price = float(meta["entry_price"])
-        else:
-            row_price = None
+
+    buy_order_id = meta.get("buy_order_id") or (
+        execution.order_id if leg != "sell" else None
+    )
+    list_order_id = execution.order_id if leg == "sell" else buy_order_id
 
     remaining_qty = _remaining_sellable_quantity(meta, execution)
+    from app.services.auto_exit import has_oco_pair
+
+    exits_already_out = bool(
+        meta.get("sell_order_open")
+        or meta.get("auto_exit_placed")
+        or has_oco_pair(meta)
+        or meta.get("target_sell_order_id")
+        or meta.get("sl_sell_order_id")
+    )
     can_place_sell = (
         leg != "sell"
         and order_type == "buy"
         and status == "completed"
         and phase == PHASE_AWAITING_SELL
         and remaining_qty > 0
-        and not meta.get("sell_order_open")
+        and not exits_already_out
     )
 
     trade_origin = meta.get("trade_origin")
@@ -938,20 +1002,24 @@ def execution_to_list_item(execution: TradeExecutionModel, signal: TradeSignalMo
 
     return ExecutionListItem(
         id=str(execution.id),
-        signal_id=str(execution.signal_id),
+        signal_id=str(execution.signal_id) if execution.signal_id else None,
         order_id=list_order_id,
         buy_order_id=buy_order_id,
         parent_execution_id=meta.get("parent_execution_id"),
         can_place_sell=can_place_sell,
         instrument_key=execution.instrument_key,
-        option_symbol=signal.option_symbol,
-        direction=signal.direction,
+        option_symbol=signal_option,
+        direction=signal_direction,
         quantity=remaining_qty if can_place_sell else execution.quantity,
         remaining_quantity=remaining_qty,
         lots=meta.get("lots"),
         lot_size=meta.get("lot_size"),
         price=row_price,
         entry_price=entry_price,
+        intent_price=intent_price,
+        broker_avg_price=broker_avg,
+        price_source=price_source,
+        app_order_tag=meta.get("app_order_tag"),
         target_price=float(meta.get("target_price")) if meta.get("target_price") else None,
         trigger_price=(
             float(meta["trigger_price"])
@@ -967,28 +1035,35 @@ def execution_to_list_item(execution: TradeExecutionModel, signal: TradeSignalMo
         order_type=order_type,
         status=status,
         executed_at=execution.executed_at,
-        pnl=float(execution.pnl) if execution.pnl else None,
+        pnl=float(execution.pnl) if execution.pnl is not None else None,
         sandbox=bool(meta.get("sandbox")),
         current_ltp=meta.get("current_ltp"),
         trade_origin=trade_origin,
         status_detail=meta.get("status_detail"),
+        nifty_setup_id=setup_id,
+        nifty_confirmed_at=nifty_confirmed_at,
     )
 
 
 def execution_to_list_items(
     execution: TradeExecutionModel,
-    signal: TradeSignalModel,
+    signal: TradeSignalModel | None,
+    *,
+    nifty_confirmed_at=None,
 ) -> list[ExecutionListItem]:
     """One row per leg — legacy trades without a sell child get a virtual sell row."""
     meta = execution.metadata_ or {}
-    items = [execution_to_list_item(execution, signal)]
+    items = [execution_to_list_item(execution, signal, nifty_confirmed_at=nifty_confirmed_at)]
     if (
         meta.get("leg") != "sell"
         and meta.get("sell_order_id")
         and not meta.get("sell_execution_id")
         and meta.get("phase") == PHASE_SELL_PENDING
+        and signal is not None
     ):
-        sell_item = execution_to_list_item(execution, signal)
+        sell_item = execution_to_list_item(
+            execution, signal, nifty_confirmed_at=nifty_confirmed_at
+        )
         sell_item = sell_item.model_copy(
             update={
                 "id": f"{execution.id}:sell",
@@ -1022,14 +1097,15 @@ def _calc_pnl(
     *,
     status: str,
     entry: float,
-    target: float,
     quantity: int,
     exit_price: float | None = None,
 ) -> float | None:
+    """Realized PnL only — never treat planned target as an exit fill."""
     if status != OrderStatus.FILLED.value:
         return None
-    sell = exit_price if exit_price and exit_price > 0 else target
-    return (sell - entry) * quantity
+    if entry <= 0 or not exit_price or exit_price <= 0 or quantity == 0:
+        return None
+    return (float(exit_price) - float(entry)) * int(quantity)
 
 
 def _positions_index(positions: list[dict]) -> dict[str, dict]:
@@ -1118,7 +1194,7 @@ async def _mark_sibling_exit_cancelled(
     sibling_meta["broker_status"] = "cancelled"
     sibling_meta["target_status"] = "CANCELLED"
     sibling_meta["status_detail"] = (
-        f"Cancelled (OCO) — {'stop loss' if filled_role == 'target' else 'target'} filled"
+        f"Cancelled (OCO) — {'target' if filled_role == 'target' else 'stop loss'} filled"
     )
     sibling.status = OrderStatus.CANCELLED.value
     sibling.metadata_ = sibling_meta
@@ -1363,6 +1439,79 @@ async def _update_parent_after_sell_sync(
                 logger.exception("ml_data exit hook failed for parent %s", parent.id)
 
 
+async def _reconcile_parent_from_exit_children(
+    session: AsyncSession,
+    execution: TradeExecutionModel,
+    meta: dict,
+) -> bool:
+    """
+    If Target/SL already filled (children terminal) but the buy parent stayed in
+    awaiting_sell — e.g. parent sandbox sync overwrote the OCO completion — finish
+    the trade from the filled child.
+    """
+    if meta.get("leg") == "sell":
+        return False
+    phase = str(meta.get("phase") or "")
+    if phase == PHASE_COMPLETE:
+        return False
+    status = (execution.status or "").lower()
+    if status in (OrderStatus.FILLED.value, "filled", "complete", "completed"):
+        return False
+
+    from app.services.auto_exit import has_oco_pair
+
+    if not (
+        meta.get("auto_exit_placed")
+        or has_oco_pair(meta)
+        or meta.get("target_sell_execution_id")
+        or meta.get("sl_sell_execution_id")
+    ):
+        return False
+
+    filled_child: TradeExecutionModel | None = None
+    for key in (
+        "target_sell_execution_id",
+        "sl_sell_execution_id",
+        "sell_execution_id",
+    ):
+        cid = meta.get(key)
+        if not cid:
+            continue
+        try:
+            child = await session.get(TradeExecutionModel, UUID(str(cid)))
+        except (TypeError, ValueError):
+            continue
+        if not child:
+            continue
+        st = (child.status or "").lower()
+        if st in (OrderStatus.FILLED.value, "filled", "complete", "completed"):
+            filled_child = child
+            break
+
+    if not filled_child:
+        return False
+
+    sell_meta = dict(filled_child.metadata_ or {})
+    update = {
+        "status": filled_child.status,
+        "phase": sell_meta.get("phase") or PHASE_COMPLETE,
+        "target_avg_price": sell_meta.get("target_avg_price") or filled_child.price,
+    }
+    await _update_parent_after_sell_sync(
+        session,
+        filled_child,
+        sell_meta,
+        update,
+        None,
+    )
+    return (execution.status or "").lower() in (
+        OrderStatus.FILLED.value,
+        "filled",
+        "complete",
+        "completed",
+    ) or str((execution.metadata_ or {}).get("phase") or "") == PHASE_COMPLETE
+
+
 async def sync_execution_status(
     execution: TradeExecutionModel,
     *,
@@ -1377,19 +1526,68 @@ async def sync_execution_status(
     from app.infrastructure.upstox.rate_limit import is_rate_limited
 
     # Pick up concurrent commits (e.g. modify SL/target) before applying broker patch.
+    # Skip refresh when this row is already dirty — a prior sell sync in this pass may
+    # have completed the parent; refresh would reload pre-flush DB state and clobber it.
     if session is not None:
         try:
-            await session.refresh(execution)
+            from sqlalchemy import inspect as sa_inspect
+
+            insp = sa_inspect(execution)
+            if insp.modified or insp.pending:
+                await session.flush()
+            else:
+                await session.refresh(execution)
         except Exception:
             pass
 
     meta = dict(execution.metadata_ or {})
     meta_before = dict(meta)
+
+    if session is not None and meta.get("leg") != "sell":
+        if await _reconcile_parent_from_exit_children(session, execution, meta):
+            return True
+        meta = dict(execution.metadata_ or {})
+        meta_before = dict(meta)
+
     order_id = (
         execution.order_id
         or meta.get("buy_order_id")
         or (meta.get("sell_order_id") if meta.get("leg") == "sell" else None)
     )
+
+    # Placement checkpoint with no broker id left stuck after a crash/exception.
+    phase_now = str(meta.get("phase") or "").lower()
+    status_now = str(execution.status or "").lower()
+    if (
+        (phase_now == PHASE_SUBMITTING or status_now == OrderStatus.SUBMITTING.value)
+        and not order_id
+        and not meta.get("buy_order_id")
+        and not meta.get("sell_order_id")
+    ):
+        ts = execution.executed_at
+        age_ok = True
+        if ts is not None:
+            from datetime import timezone as _tz
+
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=_tz.utc)
+            age_ok = (datetime.utcnow().replace(tzinfo=_tz.utc) - ts).total_seconds() >= 45
+        if age_ok:
+            leg = "sell" if meta.get("leg") == "sell" else "buy"
+            meta.update(
+                {
+                    "phase": "failed",
+                    "broker_status": "failed",
+                    "status_detail": (
+                        f"{leg.capitalize()} submission timed out — no broker order id"
+                    ),
+                    "placement_error": "stuck_submitting_no_order_id",
+                }
+            )
+            execution.status = OrderStatus.FAILED.value
+            execution.metadata_ = meta
+            return True
+
     update: dict[str, Any] = {}
     pnl: float | None = None
 
@@ -1424,22 +1622,30 @@ async def sync_execution_status(
                 update = {**update, **pos_update}
 
         if update.get("status") == OrderStatus.FILLED.value:
-            entry = float(
-                update.get("entry_avg_price")
-                or execution.price
-                or meta.get("entry_price")
-                or 0
-            )
-            target = float(meta.get("target_price") or entry)
+            is_sell = meta.get("leg") == "sell"
+            if is_sell:
+                # Sell row price is the exit — entry must come from buy fill metadata.
+                entry = float(
+                    meta.get("entry_avg_price")
+                    or meta.get("entry_price")
+                    or 0
+                )
+            else:
+                entry = float(
+                    update.get("entry_avg_price")
+                    or execution.price
+                    or meta.get("entry_price")
+                    or 0
+                )
             exit_px = (
                 update.get("target_avg_price")
                 or meta.get("target_avg_price")
                 or meta.get("exit_avg_price")
+                or meta.get("exit_price")
             )
             pnl = _calc_pnl(
                 status=update["status"],
                 entry=entry,
-                target=target,
                 quantity=execution.quantity,
                 exit_price=float(exit_px) if exit_px else None,
             )
@@ -1467,7 +1673,30 @@ async def sync_execution_status(
     )
 
     if update.get("status"):
+        new_status = str(update["status"]).lower()
+        prev_status = (execution.status or "").lower()
+        becoming_filled = new_status in (
+            OrderStatus.FILLED.value,
+            "filled",
+            "complete",
+            "completed",
+        ) and prev_status not in TERMINAL_STATUSES
         execution.status = update["status"]
+        # Stamp fill time (placement used executed_at before this).
+        if becoming_filled:
+            execution.executed_at = datetime.utcnow()
+    # Paper/market buy fill lands as awaiting_sell — stamp buy fill time once.
+    if (
+        meta.get("leg") != "sell"
+        and update.get("entry_avg_price")
+        and not meta.get("entry_filled_at")
+        and (
+            update.get("phase") == PHASE_AWAITING_SELL
+            or update.get("entry_status") == "COMPLETED"
+        )
+    ):
+        execution.executed_at = datetime.utcnow()
+        update["entry_filled_at"] = execution.executed_at.isoformat()
     meta.update(update)
     execution.metadata_ = meta
     if meta.get("leg") == "sell":
@@ -1507,49 +1736,12 @@ async def sync_execution_status(
             logger.exception("ml_data buy fill hook failed for %s", execution.id)
 
         if should_place_auto_exit(execution, meta_before, meta):
-            from app.api.v1.orders import _make_order_service
-            from app.infrastructure.database.models import TradeSignalModel
+            from app.services.auto_exit import try_place_auto_exit_if_needed
 
-            signal = await session.get(TradeSignalModel, execution.signal_id)
-            if signal:
-                meta["auto_exit_attempted_at"] = datetime.utcnow().isoformat()
-                execution.metadata_ = meta
-                try:
-                    service = _make_order_service(session)
-                    if await service.place_auto_exit_orders(execution, signal):
-                        changed = True
-                        logger.info(
-                            "Auto Target+SL placed for buy execution %s",
-                            execution.id,
-                        )
-                    else:
-                        # Keep attempted_at so cooldown applies; only mark changed
-                        # when metadata was written (always true above).
-                        remaining = int(execution.quantity or 0) - int(
-                            meta.get("sold_quantity") or 0
-                        )
-                        if remaining > 0:
-                            changed = True
-                            logger.warning(
-                                "Auto Target+SL did not complete for %s — will retry",
-                                execution.id,
-                            )
-                        else:
-                            meta["auto_exit_placed"] = True
-                            meta["phase"] = PHASE_COMPLETE
-                            execution.metadata_ = meta
-                            changed = True
-                            logger.info(
-                                "Auto Target+SL skipped for %s — position already flat",
-                                execution.id,
-                            )
-                except Exception as exc:
-                    changed = True
-                    logger.error(
-                        "Auto exit placement failed for %s: %s",
-                        execution.id,
-                        exc,
-                    )
+            # Always persist attempted_at / placement metadata from the helper.
+            await try_place_auto_exit_if_needed(session, execution)
+            changed = True
+            meta = dict(execution.metadata_ or {})
 
     if meta.get("leg") != "sell":
         phase = meta.get("phase", PHASE_BUY_PENDING)
@@ -1584,7 +1776,11 @@ async def _sync_sandbox(
         market_data,
         direction=direction,
     )
-    if ltp is None and meta.get("current_ltp") is not None:
+    # Stale current_ltp on the row must not drive SL fills (wrong-instrument
+    # premiums used to stick here and fire stop-losses immediately).
+    if ltp is None and meta.get("current_ltp") is not None and not _is_sl_exit(
+        execution, meta
+    ):
         ltp = float(meta["current_ltp"])
     entry = float(
         meta.get("entry_avg_price")
@@ -1664,6 +1860,38 @@ async def _sync_sandbox(
         }
 
     if phase == PHASE_AWAITING_SELL:
+        from app.services.auto_exit import has_oco_pair
+
+        # Do not overwrite real exit status with "Set target…" when Target/SL exist.
+        if (
+            meta.get("auto_exit_placed")
+            or has_oco_pair(meta)
+            or meta.get("sell_order_open")
+            or meta.get("target_sell_order_id")
+            or meta.get("sl_sell_order_id")
+        ):
+            tgt = float(meta.get("exit_target_price") or meta.get("target_price") or 0)
+            sl = float(meta.get("exit_sl_price") or 0)
+            parts: list[str] = []
+            if tgt > 0:
+                parts.append(f"target ₹{tgt:.2f}")
+            if sl > 0:
+                parts.append(f"SL ₹{sl:.2f}")
+            exits = ", ".join(parts) if parts else "target/SL"
+            detail = (
+                f"Exits open — {exits}"
+                + (f" — LTP ₹{ltp:.2f}" if ltp is not None else "")
+            )
+            return {
+                "status": "awaiting_sell",
+                "phase": PHASE_AWAITING_SELL,
+                "entry_status": "COMPLETED",
+                "status_detail": detail,
+                "current_ltp": ltp,
+                "sell_order_open": True,
+                "broker_source": "sandbox",
+                "last_synced_at": datetime.utcnow().isoformat(),
+            }
         detail = (
             f"Buy filled — LTP ₹{ltp:.2f}. Set target and place sell."
             if ltp is not None
@@ -1718,19 +1946,75 @@ async def _sync_sandbox(
                 "last_synced_at": datetime.utcnow().isoformat(),
             }
 
-        # Stop-loss: fill when premium falls to / through trigger (never use target-hit logic).
-        if _is_sl_exit(execution, meta) and ltp is not None:
+        # Stop-loss: fill when THIS option's premium falls to / through trigger.
+        if _is_sl_exit(execution, meta):
             trigger = float(
                 meta.get("trigger_price")
                 or meta.get("exit_sl_price")
-                or target
                 or execution.price
                 or 0
             )
+            # Never use meta.target_price for SL (legacy rows stored trigger there).
+            if trigger <= 0 and meta.get("target_price") is not None:
+                # Only accept target_price if it is below entry (looks like an SL).
+                entry_px = float(
+                    meta.get("entry_avg_price")
+                    or meta.get("entry_price")
+                    or 0
+                )
+                cand = float(meta["target_price"])
+                if entry_px <= 0 or cand < entry_px:
+                    trigger = cand
+
+            if ltp is None:
+                return {
+                    "status": "sell_pending",
+                    "phase": PHASE_SELL_PENDING,
+                    "entry_status": "COMPLETED",
+                    "target_status": "SCHEDULED",
+                    "status_detail": (
+                        f"SL pending @ ₹{trigger:.2f} — waiting for option LTP"
+                        if trigger > 0
+                        else "SL pending — waiting for option LTP"
+                    ),
+                    "current_ltp": None,
+                    "broker_source": "sandbox",
+                    "last_synced_at": datetime.utcnow().isoformat(),
+                }
+
+            # Arm on first LTP observation after placement — never fill on that tick.
+            # Prevents same-second stop-outs when buy filled on stale premium and live
+            # LTP is already ≤ entry − SL points.
+            if not meta.get("sl_armed"):
+                return {
+                    "status": "sell_pending",
+                    "phase": PHASE_SELL_PENDING,
+                    "entry_status": "COMPLETED",
+                    "target_status": "SCHEDULED",
+                    "sl_armed": True,
+                    "sl_armed_ltp": float(ltp),
+                    "status_detail": (
+                        f"SL armed @ ₹{trigger:.2f} — LTP ₹{ltp:.2f}"
+                        if trigger > 0
+                        else f"SL armed — LTP ₹{ltp:.2f}"
+                    ),
+                    "current_ltp": ltp,
+                    "broker_source": "sandbox",
+                    "last_synced_at": datetime.utcnow().isoformat(),
+                }
+
+            # Ignore stale/wrong LTP leftovers on the row (must re-fetch each sync).
             if trigger > 0 and ltp <= trigger:
                 mock_id = execution.order_id or meta.get("sell_order_id")
                 if order_service and mock_id:
                     order_service.fill_paper_mock_order(mock_id, float(ltp))
+                logger.info(
+                    "Paper SL fill %s trigger=%.2f ltp=%.2f instrument=%s",
+                    mock_id,
+                    trigger,
+                    ltp,
+                    execution.instrument_key,
+                )
                 return {
                     "status": OrderStatus.FILLED.value,
                     "phase": PHASE_COMPLETE,
@@ -1980,7 +2264,14 @@ async def sync_open_executions(session: AsyncSession) -> list[ExecutionListItem]
         .order_by(TradeExecutionModel.executed_at.desc())
         .limit(50)
     )
-    rows = result.all()
+    rows = list(result.all())
+    # Sell legs first so OCO fills update the parent before parent sandbox sync runs.
+    rows.sort(
+        key=lambda row: (
+            0 if (row[0].metadata_ or {}).get("leg") == "sell" else 1,
+            -(row[0].executed_at.timestamp() if row[0].executed_at else 0),
+        )
+    )
     changed_items: list[ExecutionListItem] = []
 
     for execution, signal in rows:
@@ -2001,6 +2292,8 @@ async def sync_open_executions(session: AsyncSession) -> list[ExecutionListItem]
             ):
                 for item in execution_to_list_items(execution, signal):
                     changed_items.append(item)
+            # Flush so parent completion from a sell is visible to later buy syncs.
+            await session.flush()
         except Exception as e:
             logger.warning("Failed syncing execution %s: %s", execution.id, e)
 

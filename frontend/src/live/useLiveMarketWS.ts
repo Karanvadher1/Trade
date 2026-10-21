@@ -2,19 +2,17 @@
  * Live prices + chart ticks only (/ws/market).
  * Does NOT refetch orders/positions — see useTradingDataSync + useTradingAlertsWS.
  */
-import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { useWebSocket } from "@/hooks/useWebSocket";
+import { normalizeInstrumentKey } from "@/lib/instrumentKey";
 import { refetchStrategyData } from "@/live/refetchTrading";
 import {
   useMarketStore,
   notifyChartTick,
-  notifyOptionTick,
   lookupOptionLtp,
   type ChartCandleUpdate,
   type ChartRefreshUpdate,
-  type OptionTickUpdate,
 } from "@/stores/marketStore";
 
 function parseOptionLtps(raw: unknown): Record<string, number> | null {
@@ -22,7 +20,7 @@ function parseOptionLtps(raw: unknown): Record<string, number> | null {
   const out: Record<string, number> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof value === "number" && Number.isFinite(value)) {
-      out[key.replace(/:/g, "|").trim()] = value;
+      out[normalizeInstrumentKey(key)] = value;
     }
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -31,13 +29,10 @@ function parseOptionLtps(raw: unknown): Record<string, number> | null {
 export function useLiveMarketWS() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const setNiftyPrice = useMarketStore((s) => s.setNiftyPrice);
-  const setOptionPremiums = useMarketStore((s) => s.setOptionPremiums);
-  const mergeOptionLtps = useMarketStore((s) => s.mergeOptionLtps);
+  const applyNiftyTick = useMarketStore((s) => s.applyNiftyTick);
   const setChartCandle = useMarketStore((s) => s.setChartCandle);
   const setChartRefresh = useMarketStore((s) => s.setChartRefresh);
-  const setTradeSetup = useMarketStore((s) => s.setTradeSetup);
-  const setTradeSignal = useMarketStore((s) => s.setTradeSignal);
+  const notifyTradeSetup = useMarketStore((s) => s.notifyTradeSetup);
 
   useWebSocket("/ws/market", (data) => {
     const msg = data as { event: string; data: Record<string, unknown> };
@@ -48,12 +43,8 @@ export function useLiveMarketWS() {
         payload.source === "websocket" || payload.source === "rest"
           ? payload.source
           : undefined;
-      setNiftyPrice(payload.nifty, source);
 
-      const optionLtps = parseOptionLtps(payload.option_ltps);
-      if (optionLtps) {
-        mergeOptionLtps(optionLtps);
-      }
+      const optionLtps = parseOptionLtps(payload.option_ltps) ?? {};
 
       const ceKey =
         typeof payload.ce_instrument_key === "string" &&
@@ -74,57 +65,42 @@ export function useLiveMarketWS() {
       const peSymbol =
         typeof payload.pe_symbol === "string" ? payload.pe_symbol : null;
 
-      if (optionLtps) {
-        mergeOptionLtps(optionLtps);
-      }
-
       let cePremium =
         typeof payload.ce_premium === "number" ? payload.ce_premium : null;
       let pePremium =
         typeof payload.pe_premium === "number" ? payload.pe_premium : null;
 
-      const mergedLtps = useMarketStore.getState().optionLtps;
+      const { optionLtps: storeLtps } = useMarketStore.getState();
+      const mergedForLookup = { ...storeLtps, ...optionLtps };
       if (ceKey && (cePremium === null || cePremium <= 0)) {
-        cePremium = lookupOptionLtp(ceKey, mergedLtps);
+        cePremium = lookupOptionLtp(ceKey, mergedForLookup);
       }
       if (peKey && (pePremium === null || pePremium <= 0)) {
-        pePremium = lookupOptionLtp(peKey, mergedLtps);
+        pePremium = lookupOptionLtp(peKey, mergedForLookup);
       }
 
-      if (
-        cePremium !== null ||
-        pePremium !== null ||
-        ceKey !== null ||
-        peKey !== null ||
-        ceStrike !== null ||
-        peStrike !== null ||
-        ceSymbol !== null ||
-        peSymbol !== null
-      ) {
-        if (ceKey && cePremium != null && cePremium > 0) {
-          mergeOptionLtps({ [ceKey.replace(/:/g, "|").trim()]: cePremium });
-        }
-        if (peKey && pePremium != null && pePremium > 0) {
-          mergeOptionLtps({ [peKey.replace(/:/g, "|").trim()]: pePremium });
-        }
-
-        setOptionPremiums(
-          cePremium != null && cePremium > 0 ? cePremium : null,
-          pePremium != null && pePremium > 0 ? pePremium : null,
-          {
-            ceInstrumentKey: ceKey,
-            peInstrumentKey: peKey,
-            ceStrike,
-            peStrike,
-            ceSymbol,
-            peSymbol,
-            source:
-              payload.source === "websocket" || payload.source === "rest"
-                ? payload.source
-                : undefined,
-          }
-        );
+      if (ceKey && cePremium != null && cePremium > 0) {
+        optionLtps[normalizeInstrumentKey(ceKey)] = cePremium;
       }
+      if (peKey && pePremium != null && pePremium > 0) {
+        optionLtps[normalizeInstrumentKey(peKey)] = pePremium;
+      }
+
+      applyNiftyTick({
+        nifty: payload.nifty,
+        optionLtps: Object.keys(optionLtps).length > 0 ? optionLtps : undefined,
+        cePremium:
+          cePremium != null && cePremium > 0 ? cePremium : undefined,
+        pePremium:
+          pePremium != null && pePremium > 0 ? pePremium : undefined,
+        ceInstrumentKey: ceKey ?? undefined,
+        peInstrumentKey: peKey ?? undefined,
+        ceStrike: ceStrike ?? undefined,
+        peStrike: peStrike ?? undefined,
+        ceSymbol: ceSymbol ?? undefined,
+        peSymbol: peSymbol ?? undefined,
+        source,
+      });
     }
 
     if (
@@ -135,7 +111,7 @@ export function useLiveMarketWS() {
       const direction = payload.direction as "CE" | "PE";
       const instrumentKey =
         typeof payload.instrument_key === "string"
-          ? payload.instrument_key.replace(/:/g, "|").trim()
+          ? normalizeInstrumentKey(payload.instrument_key)
           : "";
       const premium = payload.premium;
       const source =
@@ -145,32 +121,35 @@ export function useLiveMarketWS() {
       const symbol = typeof payload.symbol === "string" ? payload.symbol : null;
       const strike = typeof payload.strike === "number" ? payload.strike : null;
 
-      const tick: OptionTickUpdate = {
-        direction,
-        instrumentKey,
-        premium,
-        symbol,
-        strike,
-        source,
-      };
-      notifyOptionTick(tick);
-
       if (instrumentKey) {
-        mergeOptionLtps({ [instrumentKey]: premium });
-      }
+        const { ceInstrumentKey, peInstrumentKey } = useMarketStore.getState();
+        const isPrimaryCe =
+          direction === "CE" &&
+          ceInstrumentKey &&
+          instrumentKey === normalizeInstrumentKey(ceInstrumentKey);
+        const isPrimaryPe =
+          direction === "PE" &&
+          peInstrumentKey &&
+          instrumentKey === normalizeInstrumentKey(peInstrumentKey);
 
-      if (direction === "CE") {
-        setOptionPremiums(premium, null, {
-          ceInstrumentKey: instrumentKey || null,
-          ceStrike: strike,
-          ceSymbol: symbol,
-          source,
-        });
-      } else {
-        setOptionPremiums(null, premium, {
-          peInstrumentKey: instrumentKey || null,
-          peStrike: strike,
-          peSymbol: symbol,
+        applyNiftyTick({
+          optionLtps: { [instrumentKey]: premium },
+          ...(isPrimaryCe
+            ? {
+                cePremium: premium,
+                ceInstrumentKey: instrumentKey,
+                ceStrike: strike,
+                ceSymbol: symbol,
+              }
+            : {}),
+          ...(isPrimaryPe
+            ? {
+                pePremium: premium,
+                peInstrumentKey: instrumentKey,
+                peStrike: strike,
+                peSymbol: symbol,
+              }
+            : {}),
           source,
         });
       }
@@ -187,11 +166,10 @@ export function useLiveMarketWS() {
     }
 
     if (msg.event === "trade_setup" && payload.id) {
-      setTradeSetup(payload as unknown as import("@/types").ChartSetupOverlay);
+      notifyTradeSetup();
       refetchStrategyData(queryClient);
     }
     if (msg.event === "trade_signal" && payload.id) {
-      setTradeSignal(payload as unknown as import("@/types").ChartSignalOverlay);
       refetchStrategyData(queryClient);
     }
 
@@ -221,8 +199,4 @@ export function useLiveMarketWS() {
       })();
     }
   });
-
-  useEffect(() => {
-    // mounts /ws/market
-  }, []);
 }

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 
@@ -10,14 +11,23 @@ _connections: list[WebSocket] = []
 
 
 async def broadcast_market(payload: dict) -> None:
-    disconnected = []
-    for ws in _connections:
+    """Fan-out to clients; never let one slow/dead socket block live ticks."""
+    if not _connections:
+        return
+    dead: list[WebSocket] = []
+    # Snapshot — clients may connect/disconnect during send.
+    clients = list(_connections)
+    for ws in clients:
         try:
-            await ws.send_json(payload)
+            await asyncio.wait_for(ws.send_json(payload), timeout=0.5)
         except Exception:
-            disconnected.append(ws)
-    for ws in disconnected:
-        _connections.remove(ws)
+            dead.append(ws)
+    if dead:
+        for ws in dead:
+            try:
+                _connections.remove(ws)
+            except ValueError:
+                pass
 
 
 @router.websocket("/ws/market")
@@ -28,9 +38,17 @@ async def market_websocket(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive_text()
-            msg = json.loads(data)
+            try:
+                msg = json.loads(data)
+            except (json.JSONDecodeError, TypeError):
+                continue
             if msg.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
-        _connections.remove(websocket)
-        logger.info("Market WebSocket client disconnected")
+        pass
+    finally:
+        try:
+            _connections.remove(websocket)
+        except ValueError:
+            pass
+        logger.info("Market WebSocket client disconnected (%d left)", len(_connections))

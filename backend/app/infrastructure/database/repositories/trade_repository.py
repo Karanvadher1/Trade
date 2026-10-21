@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
@@ -234,11 +234,24 @@ class TradeSignalRepository(ITradeSignalRepository):
         return result.scalar() or 0
 
     async def sum_today_pnl(self) -> float:
-        today = datetime.now(timezone.utc).date()
+        """Sum realized PnL for completed buy legs today (IST). Sell legs excluded."""
+        from app.services.trading_day import ist_day_bounds_utc
+
+        start, end = ist_day_bounds_utc()
+        meta = TradeExecutionModel.metadata_
         result = await self._session.execute(
             select(func.coalesce(func.sum(TradeExecutionModel.pnl), 0))
             .select_from(TradeExecutionModel)
-            .where(func.date(TradeExecutionModel.executed_at) == today)
+            .where(
+                TradeExecutionModel.executed_at >= start,
+                TradeExecutionModel.executed_at <= end,
+                TradeExecutionModel.pnl.isnot(None),
+                or_(meta["leg"].astext.is_(None), meta["leg"].astext != "sell"),
+                or_(
+                    meta["phase"].astext == "complete",
+                    TradeExecutionModel.status.in_(["filled", "complete", "completed"]),
+                ),
+            )
         )
         return float(result.scalar() or 0)
 
@@ -293,6 +306,27 @@ class TradeSignalRepository(ITradeSignalRepository):
             ),
         )
 
+    def _open_buy_phase_clause(self):
+        """Buy still live — submitting through exits pending (not completed round-trip)."""
+        meta = TradeExecutionModel.metadata_
+        return and_(
+            *self._buy_leg_clause(),
+            TradeExecutionModel.status.notin_(["cancelled", "rejected", "failed"]),
+            or_(
+                meta["phase"].astext.in_(
+                    ["submitting", "buy_pending", "awaiting_sell", "sell_pending"]
+                ),
+                TradeExecutionModel.status.in_(
+                    ["pending", "open", "placed", "active", "awaiting_sell", "sell_pending"]
+                ),
+            ),
+            # Completed round-trips keep status filled/completed with phase=complete.
+            or_(
+                meta["phase"].astext.is_(None),
+                meta["phase"].astext != "complete",
+            ),
+        )
+
     async def seconds_since_last_buy(self) -> float | None:
         result = await self._session.execute(
             select(TradeExecutionModel.executed_at)
@@ -308,10 +342,38 @@ class TradeSignalRepository(ITradeSignalRepository):
             ts = ts.replace(tzinfo=timezone.utc)
         return (now - ts).total_seconds()
 
+    def _setup_buy_placed_clause(self):
+        """Any non-failed buy for a setup — one buy(+sell) per setup id; completed blocks that id."""
+        return and_(
+            *self._buy_leg_clause(),
+            TradeExecutionModel.status.notin_(["cancelled", "rejected", "failed"]),
+        )
+
+    def _today_ist_execution_clause(self):
+        """True when executed_at falls on today's calendar date in Asia/Kolkata.
+
+        ``executed_at`` is timestamptz. Use a single zone conversion — do not wrap
+        ``timezone('UTC', …)`` first (that shifts IST mornings onto the prior day).
+        """
+        return func.date(
+            func.timezone("Asia/Kolkata", TradeExecutionModel.executed_at)
+        ) == func.date(func.timezone("Asia/Kolkata", func.now()))
+
+    async def has_buy_for_signal(self, signal_id: UUID) -> bool:
+        """True when this signal already has a non-failed buy (filled or closed)."""
+        result = await self._session.execute(
+            select(func.count())
+            .select_from(TradeExecutionModel)
+            .where(
+                TradeExecutionModel.signal_id == signal_id,
+                self._setup_buy_placed_clause(),
+            )
+        )
+        return (result.scalar() or 0) > 0
+
     async def has_buy_for_setup_pair(
         self, nifty_setup_id: UUID, option_setup_id: UUID
     ) -> bool:
-        meta = TradeExecutionModel.metadata_
         result = await self._session.execute(
             select(func.count())
             .select_from(TradeExecutionModel)
@@ -319,25 +381,93 @@ class TradeSignalRepository(ITradeSignalRepository):
             .where(
                 TradeSignalModel.nifty_setup_id == nifty_setup_id,
                 TradeSignalModel.option_setup_id == option_setup_id,
-                or_(meta["leg"].astext.is_(None), meta["leg"].astext != "sell"),
-                TradeExecutionModel.status.notin_(["cancelled", "rejected", "failed"]),
+                self._setup_buy_placed_clause(),
             )
         )
         return (result.scalar() or 0) > 0
 
     async def has_buy_for_nifty_setup(self, nifty_setup_id: UUID) -> bool:
-        meta = TradeExecutionModel.metadata_
         result = await self._session.execute(
             select(func.count())
             .select_from(TradeExecutionModel)
             .join(TradeSignalModel, TradeExecutionModel.signal_id == TradeSignalModel.id)
             .where(
                 TradeSignalModel.nifty_setup_id == nifty_setup_id,
-                or_(meta["leg"].astext.is_(None), meta["leg"].astext != "sell"),
-                TradeExecutionModel.status.notin_(["cancelled", "rejected", "failed"]),
+                self._setup_buy_placed_clause(),
             )
         )
         return (result.scalar() or 0) > 0
+
+    async def has_buy_for_instrument_today(self, instrument_key: str) -> bool:
+        """True when this option still has an open/pending buy (not after Target/SL complete).
+
+        A later breakout at a new time gets a new setup id and may buy the same
+        contract again once the prior round-trip is complete.
+        """
+        from app.infrastructure.upstox.instrument_keys import normalize_instrument_key
+
+        norm = normalize_instrument_key(instrument_key)
+        if not norm:
+            return False
+        result = await self._session.execute(
+            select(TradeExecutionModel.instrument_key).where(
+                self._open_buy_phase_clause(),
+                self._today_ist_execution_clause(),
+            )
+        )
+        for (key,) in result.all():
+            if key and normalize_instrument_key(str(key)) == norm:
+                return True
+        return False
+
+    async def has_buy_for_equivalent_nifty_setup(
+        self,
+        direction: Direction | str,
+        timeframe: str,
+        setup_high: Decimal,
+        setup_low: Decimal,
+        *,
+        confirmed_at: datetime | None = None,
+    ) -> bool:
+        """True when this breakout *event* was already bought (even after Target/SL).
+
+        Identity is direction + confirmation time (±2 minutes). Levels and
+        timeframe are ignored so a 1m/3m rescan or slight high/low drift cannot
+        rebuy the same 10:15 breakout. A later 11:55 breakout stays allowed.
+        """
+        if confirmed_at is None:
+            return False
+
+        dir_val = direction.value if isinstance(direction, Direction) else str(direction)
+        conf = confirmed_at
+        if conf.tzinfo is not None:
+            conf = conf.astimezone(timezone.utc).replace(tzinfo=None)
+
+        result = await self._session.execute(
+            select(
+                TradeSetupModel.confirmed_at,
+            )
+            .select_from(TradeExecutionModel)
+            .join(TradeSignalModel, TradeExecutionModel.signal_id == TradeSignalModel.id)
+            .join(TradeSetupModel, TradeSignalModel.nifty_setup_id == TradeSetupModel.id)
+            .where(
+                self._setup_buy_placed_clause(),
+                TradeSetupModel.direction == dir_val,
+                TradeSetupModel.asset_type == AssetType.NIFTY.value,
+                self._today_ist_execution_clause(),
+            )
+        )
+        # ±2 minutes covers bucket edge / 1m vs 3m confirm skew for one event.
+        window = timedelta(minutes=2)
+        for (other_conf,) in result.all():
+            if other_conf is None:
+                continue
+            other = other_conf
+            if other.tzinfo is not None:
+                other = other.astimezone(timezone.utc).replace(tzinfo=None)
+            if abs(other - conf) <= window:
+                return True
+        return False
 
     async def has_pending_buy_for_signal(self, signal_id: UUID) -> bool:
         result = await self._session.execute(

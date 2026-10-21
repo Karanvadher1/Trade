@@ -105,7 +105,7 @@ def _mark_buy_placed_success(
     *,
     price_type: str = "limit",
 ) -> None:
-    """Record broker order id after placement — stay in buy_pending until fill."""
+    """Record broker order id after placement — mark filled immediately when broker already filled."""
     order_id = order_response.get("order_id") or execution.order_id
     if not order_id:
         return
@@ -113,27 +113,64 @@ def _mark_buy_placed_success(
     entry = order_response.get("entry_price") or order_response.get("price")
     entry_f = float(entry) if entry is not None else float(execution.price or 0)
     is_market = price_type == "market" or "MARKET" in (execution.order_type or "").upper()
-    label = "Market buy submitted" if is_market else "Buy limit submitted"
+    broker_status = str(
+        order_response.get("broker_status") or order_response.get("status") or ""
+    ).lower()
+    already_filled = broker_status in {
+        "complete",
+        "completed",
+        "filled",
+        "traded",
+        "executed",
+    }
+
     meta = dict(execution.metadata_ or {})
-    meta.update(
-        {
-            "phase": PHASE_BUY_PENDING,
-            "buy_order_id": order_id,
-            "entry_status": "OPEN",
-            "entry_price": entry_f if entry_f > 0 else meta.get("entry_price"),
-            "broker_status": "placed",
-            "status_detail": f"{label} · id {order_id} — waiting for broker fill",
-            "buy_placed_at": datetime.utcnow().isoformat(),
-            "price_type": price_type,
-        }
-    )
+    if already_filled and (is_market or order_response.get("sandbox")):
+        # Paper MARKET (and any instant fill) — do not leave the row "waiting".
+        meta.update(
+            {
+                "phase": PHASE_AWAITING_SELL,
+                "buy_order_id": order_id,
+                "entry_status": "COMPLETED",
+                "entry_avg_price": entry_f if entry_f > 0 else meta.get("entry_avg_price"),
+                "entry_price": entry_f if entry_f > 0 else meta.get("entry_price"),
+                "broker_status": "complete",
+                "status_detail": (
+                    f"Market buy filled @ ₹{entry_f:.2f}"
+                    if entry_f > 0
+                    else "Market buy filled"
+                ),
+                "buy_placed_at": datetime.utcnow().isoformat(),
+                "price_type": price_type,
+            }
+        )
+        execution.status = "active"
+    else:
+        label = "Market buy submitted" if is_market else "Buy limit submitted"
+        meta.update(
+            {
+                "phase": PHASE_BUY_PENDING,
+                "buy_order_id": order_id,
+                "entry_status": "OPEN",
+                "entry_price": entry_f if entry_f > 0 else meta.get("entry_price"),
+                "broker_status": "placed",
+                "status_detail": f"{label} · id {order_id} — waiting for broker fill",
+                "buy_placed_at": datetime.utcnow().isoformat(),
+                "price_type": price_type,
+            }
+        )
+        execution.status = OrderStatus.PENDING.value
+
     if order_response.get("sandbox"):
         meta["sandbox"] = True
+    if order_response.get("paper_trading"):
+        meta["paper_trading"] = True
     if order_response.get("placement_warning"):
         meta["placement_warning"] = order_response["placement_warning"]
+    if order_response.get("tag"):
+        meta["app_order_tag"] = order_response["tag"]
 
     execution.order_id = order_id
-    execution.status = OrderStatus.PENDING.value
     execution.metadata_ = meta
     if entry_f > 0:
         execution.price = entry_f
@@ -215,8 +252,10 @@ class OrderExecutionService:
         self,
         instrument_key: str,
         fallback: float,
+        *,
+        allow_rest: bool = True,
     ) -> float:
-        """Best-effort LTP at order time — monitor cache, then REST, then fallback."""
+        """Best-effort LTP at order time — monitor cache first (fast), optional REST."""
         from app.app_state import get_app_state
 
         state = get_app_state()
@@ -225,16 +264,116 @@ class OrderExecutionService:
             if live is not None and live > 0:
                 return float(live)
 
-        try:
-            services = create_services()
-            quotes = await services["market_data"].get_quote([instrument_key])
-            quote = resolve_quote(quotes, instrument_key)
-            if quote and quote.ltp and quote.ltp > 0:
-                return float(quote.ltp)
-        except Exception as exc:
-            logger.debug("LTP lookup for order failed: %s", exc)
+        if allow_rest:
+            try:
+                services = create_services()
+                quotes = await services["market_data"].get_quote([instrument_key])
+                quote = resolve_quote(quotes, instrument_key)
+                if quote and quote.ltp and quote.ltp > 0:
+                    return float(quote.ltp)
+            except Exception as exc:
+                logger.debug("LTP lookup for order failed: %s", exc)
+            return fallback if fallback > 0 else 0.0
 
-        return fallback if fallback > 0 else 0.0
+        # Cache miss with allow_rest=False: do NOT return signal/entry fallback as if it
+        # were live LTP (paper buys were filling stale and SL hit immediately).
+        return 0.0
+
+    async def _resolve_nifty_spot(self, fallback: float) -> Decimal:
+        """NIFTY LTP for breakout buys — never hard-depend on a flaky REST quote."""
+        settings = get_settings()
+        nifty_key = settings.nifty_instrument_key
+
+        from app.app_state import get_app_state
+
+        state = get_app_state()
+        monitor = state.market_monitor if state else None
+        if monitor is not None:
+            latest = monitor.latest_nifty
+            if latest and latest > 0:
+                return Decimal(str(latest))
+            live = monitor._resolve_live_ltp(nifty_key)
+            if live is not None and live > 0:
+                return Decimal(str(live))
+
+        rest_ltp = await self._resolve_instrument_ltp(
+            nifty_key, fallback=0.0, allow_rest=True
+        )
+        if rest_ltp > 0:
+            return Decimal(str(rest_ltp))
+
+        if fallback and fallback > 0:
+            return Decimal(str(fallback))
+
+        sandbox = float(settings.sandbox_nifty_ltp or 0)
+        if sandbox > 0:
+            logger.warning(
+                "NIFTY spot falling back to sandbox_nifty_ltp=%.2f", sandbox
+            )
+            return Decimal(str(sandbox))
+        return Decimal("0")
+
+    async def _record_failed_manual_buy(
+        self,
+        *,
+        error: str,
+        instrument_key: str | None,
+        option_symbol: str | None,
+        direction: str,
+        quantity: int | None,
+        user_id: UUID | None = None,
+    ) -> None:
+        """Persist a failed buy attempt so it appears under Failed orders."""
+        key = (instrument_key or "").strip() or f"MANUAL|{direction}"
+        qty = int(quantity) if quantity and quantity > 0 else 0
+        if qty <= 0:
+            qty = int(get_settings().default_nifty_lot_size or 65)
+        try:
+            try:
+                await self._session.rollback()
+            except Exception:
+                logger.debug("rollback before failed-buy record skipped", exc_info=True)
+
+            execution = TradeExecutionModel(
+                id=uuid4(),
+                signal_id=None,
+                user_id=user_id,
+                order_id=None,
+                instrument_key=key,
+                quantity=qty,
+                order_type="MARKET_BUY",
+                price=None,
+                status=OrderStatus.FAILED.value,
+                executed_at=datetime.utcnow(),
+                metadata_={
+                    "phase": "failed",
+                    "leg": "buy",
+                    "broker_status": "failed",
+                    "status_detail": error,
+                    "placement_error": error,
+                    "trade_origin": "manual",
+                    "option_symbol": option_symbol,
+                    "direction": direction,
+                    "price_type": "market",
+                },
+            )
+            self._session.add(execution)
+            await self._audit_repo.log(
+                action="ORDER_BUY_FAILED",
+                entity_type="trade_execution",
+                entity_id=str(execution.id),
+                details={
+                    "error": error,
+                    "instrument_key": key,
+                    "option_symbol": option_symbol,
+                    "direction": direction,
+                    "quantity": qty,
+                },
+                user_id=user_id,
+            )
+            await self._session.commit()
+        except Exception:
+            logger.exception("Failed to persist manual buy failure record")
 
     async def _resolve_order_quantity(
         self,
@@ -466,11 +605,48 @@ class OrderExecutionService:
             )
 
     async def _validate_setup_not_traded(self, signal: TradeSignal) -> None:
+        if await self._signal_repo.has_buy_for_nifty_setup(signal.nifty_setup_id):
+            raise OrderExecutionError("Buy already placed for this trade setup")
         if await self._signal_repo.has_buy_for_setup_pair(
             signal.nifty_setup_id,
             signal.option_setup_id,
         ):
             raise OrderExecutionError("Buy already placed for this trade setup")
+        nifty_setup = await self._setup_repo.get_by_id(signal.nifty_setup_id)
+        if nifty_setup is not None and await self._signal_repo.has_buy_for_equivalent_nifty_setup(
+            nifty_setup.direction,
+            nifty_setup.timeframe,
+            nifty_setup.setup_high,
+            nifty_setup.setup_low,
+            confirmed_at=nifty_setup.confirmed_at,
+        ):
+            raise OrderExecutionError(
+                "Buy already placed for this breakout setup"
+            )
+        if signal.instrument_key and await self._signal_repo.has_buy_for_instrument_today(
+            signal.instrument_key
+        ):
+            raise OrderExecutionError(
+                "Open buy already exists for this option — wait for Target/SL to finish"
+            )
+
+    async def _retire_traded_setups(self, signal: TradeSignal) -> None:
+        """Mark NIFTY + option setups invalidated after a buy — one trade per setup."""
+        for setup_id in (signal.nifty_setup_id, signal.option_setup_id):
+            if not setup_id:
+                continue
+            setup = await self._setup_repo.get_by_id(setup_id)
+            if setup is None:
+                continue
+            if setup.status not in (SetupStatus.PENDING, SetupStatus.CONFIRMED):
+                continue
+            setup.invalidate()
+            await self._setup_repo.update(setup)
+            logger.info(
+                "Setup %s invalidated after buy on signal %s",
+                setup_id,
+                signal.id,
+            )
 
     async def _persist_execution_checkpoint(self, execution: TradeExecutionModel) -> None:
         """Commit execution row before calling Upstox so placement is always traceable."""
@@ -487,6 +663,12 @@ class OrderExecutionService:
         parent_execution_id: UUID | None = None,
         signal_id: UUID | None = None,
     ) -> None:
+        # Prior flush may have aborted the transaction — clear before writing failure.
+        try:
+            await self._session.rollback()
+        except Exception:
+            logger.debug("rollback before mark-failed skipped", exc_info=True)
+        await self._session.refresh(execution)
         meta = dict(execution.metadata_ or {})
         meta.update(
             {
@@ -537,13 +719,41 @@ class OrderExecutionService:
         price_type_norm: str,
         limit_price: float | None,
         reference_price: float,
+        execution: TradeExecutionModel | None = None,
+        order_tag: str | None = None,
     ) -> tuple[dict, str, float]:
+        from app.services.order_bridge import create_app_order, mark_app_order_submitted, new_order_tag
+
+        tag = order_tag or new_order_tag()
+        intent_px = (
+            float(limit_price)
+            if price_type_norm == "limit" and limit_price is not None and limit_price > 0
+            else (reference_price if reference_price > 0 else float(signal.entry_price or 0))
+        )
+        app_order = None
+        if execution is not None:
+            app_order = await create_app_order(
+                self._session,
+                execution_id=execution.id,
+                signal_id=signal.id if hasattr(signal, "id") else None,
+                instrument_key=signal.instrument_key,
+                option_symbol=getattr(signal, "option_symbol", None),
+                leg="buy",
+                side="BUY",
+                order_type="MARKET" if price_type_norm == "market" else "LIMIT",
+                quantity=units,
+                intent_price=intent_px if intent_px > 0 else None,
+                notes="buy_place",
+                tag=tag,
+            )
+
         if price_type_norm == "market":
             order_response = await self._order_service.place_market_order(
                 instrument_key=signal.instrument_key,
                 quantity=units,
                 transaction_type="BUY",
                 reference_price=reference_price,
+                tag=tag,
             )
             order_type_db = "MARKET_BUY"
             exec_price = float(
@@ -551,25 +761,59 @@ class OrderExecutionService:
                 or order_response.get("price")
                 or reference_price
             )
-            return order_response, order_type_db, exec_price
+        else:
+            resolved_limit = (
+                float(limit_price)
+                if limit_price is not None and limit_price > 0
+                else (reference_price if reference_price > 0 else float(signal.entry_price))
+            )
+            order_response = await self._order_service.place_limit_order(
+                instrument_key=signal.instrument_key,
+                quantity=units,
+                price=resolved_limit,
+                transaction_type="BUY",
+                tag=tag,
+            )
+            order_type_db = "LIMIT_BUY"
+            exec_price = (
+                float(order_response["price"])
+                if order_response.get("price") is not None
+                else resolved_limit
+            )
 
-        resolved_limit = (
-            float(limit_price)
-            if limit_price is not None and limit_price > 0
-            else (reference_price if reference_price > 0 else float(signal.entry_price))
-        )
-        order_response = await self._order_service.place_limit_order(
-            instrument_key=signal.instrument_key,
-            quantity=units,
-            price=resolved_limit,
-            transaction_type="BUY",
-        )
-        order_type_db = "LIMIT_BUY"
-        exec_price = (
-            float(order_response["price"])
-            if order_response.get("price") is not None
-            else resolved_limit
-        )
+        order_response["tag"] = tag
+        if app_order is not None:
+            await mark_app_order_submitted(
+                self._session, app_order, order_response.get("order_id")
+            )
+            # Seed Table 2 immediately from place response (paper fills included).
+            from app.services.order_bridge import upsert_broker_order
+
+            seed = {
+                "order_id": order_response.get("order_id"),
+                "status": order_response.get("status") or order_response.get("broker_status"),
+                "average_price": order_response.get("entry_price")
+                or order_response.get("average_price")
+                or order_response.get("price"),
+                "price": order_response.get("price") or intent_px,
+                "quantity": units,
+                "filled_quantity": units
+                if str(order_response.get("status") or "").lower()
+                in ("filled", "complete", "completed")
+                or str(order_response.get("broker_status") or "").lower()
+                in ("complete", "filled")
+                else 0,
+                "pending_quantity": 0
+                if str(order_response.get("broker_status") or "").lower()
+                in ("complete", "filled")
+                else units,
+                "instrument_key": signal.instrument_key,
+                "order_type": order_type_db,
+                "transaction_type": "BUY",
+                "tag": tag,
+            }
+            await upsert_broker_order(self._session, seed, app_order=app_order, tag=tag)
+
         return order_response, order_type_db, exec_price
 
     async def _place_broker_sell(
@@ -646,10 +890,34 @@ class OrderExecutionService:
         )
 
         price_type_norm = (price_type or "market").lower()
+        # Prefer live tick cache — do not block placement on a REST quote round-trip.
         reference_price = await self._resolve_instrument_ltp(
             signal.instrument_key,
             float(signal.entry_price),
+            allow_rest=False,
         )
+        if reference_price <= 0:
+            reference_price = await self._resolve_instrument_ltp(
+                signal.instrument_key,
+                float(signal.entry_price),
+                allow_rest=True,
+            )
+
+        # Options move fast: a buy limit already at/above LTP is marketable — send MARKET.
+        if (
+            price_type_norm == "limit"
+            and limit_price is not None
+            and float(limit_price) > 0
+            and reference_price > 0
+            and float(limit_price) + 1e-9 >= reference_price
+        ):
+            logger.info(
+                "Buy limit ₹%.2f >= LTP ₹%.2f — upgrading to MARKET for instant fill",
+                float(limit_price),
+                reference_price,
+            )
+            price_type_norm = "market"
+
         order_type_db = "MARKET_BUY" if price_type_norm == "market" else "LIMIT_BUY"
         draft_price = (
             reference_price
@@ -696,46 +964,61 @@ class OrderExecutionService:
         await self._persist_execution_checkpoint(execution)
 
         try:
-            order_response, order_type_db, exec_price = await self._place_broker_buy(
-                signal=signal,
-                units=units,
-                price_type_norm=price_type_norm,
-                limit_price=limit_price,
-                reference_price=reference_price,
+            try:
+                order_response, order_type_db, exec_price = await self._place_broker_buy(
+                    signal=signal,
+                    units=units,
+                    price_type_norm=price_type_norm,
+                    limit_price=limit_price,
+                    reference_price=reference_price,
+                    execution=execution,
+                )
+            except UpstoxAPIError as exc:
+                recovered_id = _extract_order_id_from_payload(str(exc))
+                if recovered_id:
+                    order_response = {
+                        "order_id": recovered_id,
+                        "status": "pending",
+                        "placement_warning": str(exc),
+                    }
+                    order_type_db = (
+                        "MARKET_BUY" if price_type_norm == "market" else "LIMIT_BUY"
+                    )
+                    exec_price = draft_price
+                else:
+                    await self._mark_broker_placement_failed(
+                        execution,
+                        _friendly_upstox_error(exc),
+                        leg="buy",
+                        user_id=user_id,
+                        signal_id=signal.id,
+                    )
+                    raise OrderExecutionError(_friendly_upstox_error(exc)) from exc
+
+            execution.order_type = order_type_db
+            if exec_price > 0:
+                execution.price = exec_price
+            _mark_buy_placed_success(execution, order_response, price_type=price_type_norm)
+
+            signal.status = SignalStatus.EXECUTED
+            signal.user_action = "BUY_NOW"
+            signal.user_action_at = datetime.utcnow()
+            if exec_price > 0:
+                signal.entry_price = Decimal(str(exec_price))
+            await self._signal_repo.update(signal)
+            await self._retire_traded_setups(signal)
+        except OrderExecutionError:
+            raise
+        except Exception as exc:
+            # Checkpoint already committed as "submitting" — never leave it stuck.
+            await self._mark_broker_placement_failed(
+                execution,
+                str(exc)[:240] or "buy placement failed",
+                leg="buy",
+                user_id=user_id,
+                signal_id=signal.id,
             )
-        except UpstoxAPIError as exc:
-            recovered_id = _extract_order_id_from_payload(str(exc))
-            if recovered_id:
-                order_response = {
-                    "order_id": recovered_id,
-                    "status": "pending",
-                    "placement_warning": str(exc),
-                }
-                order_type_db = (
-                    "MARKET_BUY" if price_type_norm == "market" else "LIMIT_BUY"
-                )
-                exec_price = draft_price
-            else:
-                await self._mark_broker_placement_failed(
-                    execution,
-                    _friendly_upstox_error(exc),
-                    leg="buy",
-                    user_id=user_id,
-                    signal_id=signal.id,
-                )
-                raise OrderExecutionError(_friendly_upstox_error(exc)) from exc
-
-        execution.order_type = order_type_db
-        if exec_price > 0:
-            execution.price = exec_price
-        _mark_buy_placed_success(execution, order_response, price_type=price_type_norm)
-
-        signal.status = SignalStatus.EXECUTED
-        signal.user_action = "BUY_NOW"
-        signal.user_action_at = datetime.utcnow()
-        if exec_price > 0:
-            signal.entry_price = Decimal(str(exec_price))
-        await self._signal_repo.update(signal)
+            raise OrderExecutionError(f"Buy placement failed: {exc}") from exc
 
         await self._audit_repo.log(
             action="ORDER_BUY_PLACED",
@@ -768,17 +1051,54 @@ class OrderExecutionService:
         from app.services.order_status_sync import fetch_order_details_after_place
 
         if execution.order_id:
-            await fetch_order_details_after_place(
-                execution,
-                execution.order_id,
-                order_service=self._order_service,
-                leg="buy",
+            is_sandbox = bool(
+                order_response.get("sandbox") or order_response.get("paper_trading")
             )
+            if not is_sandbox:
+                # Market fills are usually instant — short poll, then place exits.
+                attempts = 4 if price_type_norm == "market" else 6
+                delay = 0.12 if price_type_norm == "market" else 0.2
+                await fetch_order_details_after_place(
+                    execution,
+                    execution.order_id,
+                    order_service=self._order_service,
+                    leg="buy",
+                    attempts=attempts,
+                    delay_sec=delay,
+                )
+                try:
+                    from app.services.order_bridge import (
+                        sync_execution_meta_from_broker,
+                        upsert_broker_order,
+                    )
+
+                    details = {
+                        "order_id": execution.order_id,
+                        "status": (execution.metadata_ or {}).get("broker_status"),
+                        "average_price": (execution.metadata_ or {}).get("entry_avg_price"),
+                        "price": (execution.metadata_ or {}).get("entry_price"),
+                        "tag": order_response.get("tag"),
+                    }
+                    await upsert_broker_order(
+                        self._session,
+                        details,
+                        tag=order_response.get("tag"),
+                    )
+                    await sync_execution_meta_from_broker(
+                        self._session, execution, leg="buy"
+                    )
+                except Exception:
+                    logger.exception("Post-place broker bridge sync failed")
             await self._refresh_sandbox_fill(
                 execution,
                 signal,
                 order_response.get("sandbox"),
             )
+            # Live market buys often fill instantly — place Target+SL now so
+            # Upstox owns the exits (do not wait for the next sync poll).
+            from app.services.auto_exit import try_place_auto_exit_if_needed
+
+            await try_place_auto_exit_if_needed(self._session, execution, signal)
 
         if release_strategy_pipeline:
             from app.services.setup_origin import notify_strategy_setup_consumed
@@ -898,33 +1218,58 @@ class OrderExecutionService:
         await self._persist_execution_checkpoint(sell_execution)
 
         try:
-            sell_response, order_type_db, sell_price = await self._place_broker_sell(
-                execution=execution,
-                units=units,
-                price_type_norm=price_type_norm,
-                target_price=target_price,
-                entry=entry,
-            )
-        except UpstoxAPIError as exc:
-            recovered_id = _extract_order_id_from_payload(str(exc))
-            if recovered_id:
-                sell_response = {
-                    "order_id": recovered_id,
-                    "status": "pending",
-                    "placement_warning": str(exc),
-                }
-                sell_price = draft_sell_price
-            else:
-                await self._mark_broker_placement_failed(
-                    sell_execution,
-                    _friendly_upstox_error(exc),
-                    leg="sell",
-                    user_id=user_id,
-                    parent_execution_id=execution.id,
+            try:
+                sell_response, order_type_db, sell_price = await self._place_broker_sell(
+                    execution=execution,
+                    units=units,
+                    price_type_norm=price_type_norm,
+                    target_price=target_price,
+                    entry=entry,
                 )
-                raise OrderExecutionError(_friendly_upstox_error(exc)) from exc
+            except UpstoxAPIError as exc:
+                recovered_id = _extract_order_id_from_payload(str(exc))
+                if recovered_id:
+                    sell_response = {
+                        "order_id": recovered_id,
+                        "status": "pending",
+                        "placement_warning": str(exc),
+                    }
+                    sell_price = draft_sell_price
+                    order_type_db = (
+                        "MARKET_SELL" if price_type_norm == "market" else "LIMIT_SELL"
+                    )
+                else:
+                    await self._mark_broker_placement_failed(
+                        sell_execution,
+                        _friendly_upstox_error(exc),
+                        leg="sell",
+                        user_id=user_id,
+                        parent_execution_id=execution.id,
+                    )
+                    raise OrderExecutionError(_friendly_upstox_error(exc)) from exc
+        except OrderExecutionError:
+            raise
+        except Exception as exc:
+            await self._mark_broker_placement_failed(
+                sell_execution,
+                str(exc)[:240] or "sell placement failed",
+                leg="sell",
+                user_id=user_id,
+                parent_execution_id=execution.id,
+            )
+            raise OrderExecutionError(f"Sell placement failed: {exc}") from exc
 
         sell_order_id = sell_response.get("order_id")
+        if not sell_order_id:
+            await self._mark_broker_placement_failed(
+                sell_execution,
+                "Broker accepted sell but returned no order id",
+                leg="sell",
+                user_id=user_id,
+                parent_execution_id=execution.id,
+            )
+            raise OrderExecutionError("Sell placement failed — no order id from broker")
+
         sell_meta = {
             "leg": LEG_SELL,
             "parent_execution_id": str(execution.id),
@@ -1068,6 +1413,9 @@ class OrderExecutionService:
         if price_type == "sl" and price > 0:
             sell_meta["target_price"] = float(price)
             sell_meta["status_detail"] = f"Stop loss pending @ ₹{price:.2f}"
+            # Paper: first LTP observation only arms SL; fill on a later adverse tick.
+            sell_meta["sl_armed"] = False
+            sell_meta["sl_placed_at"] = datetime.utcnow().isoformat()
         # Always mark paper exits so sync uses sandbox fill rules.
         if is_paper_trading() or order_response.get("sandbox"):
             sell_meta["sandbox"] = True
@@ -1109,6 +1457,12 @@ class OrderExecutionService:
         meta = dict(execution.metadata_ or {})
         if meta.get("leg") == LEG_SELL:
             raise OrderExecutionError("Use the buy execution to place exit orders")
+        from app.services.auto_exit import has_oco_pair
+
+        if meta.get("auto_exit_placed") or has_oco_pair(meta):
+            raise OrderExecutionError(
+                "Target and stop-loss already placed — use Modify to change prices"
+            )
         await self._assert_no_open_sell(meta)
 
         phase = meta.get("phase", PHASE_BUY_PENDING)
@@ -1147,8 +1501,19 @@ class OrderExecutionService:
             sl_trigger=sl_trigger,
             manual=True,
         )
+        parent_meta = dict(execution.metadata_ or {})
         if not placed:
-            raise OrderExecutionError("Failed to place target and/or stop loss orders")
+            # Keep exit_last_error / status_detail on the buy row for the UI.
+            try:
+                await self._session.commit()
+            except Exception:
+                logger.debug("exit failure meta commit skipped", exc_info=True)
+            err = parent_meta.get("exit_last_error") or parent_meta.get("status_detail")
+            raise OrderExecutionError(
+                err
+                if err
+                else "Failed to place target and stop loss orders"
+            )
 
         await self._audit_repo.log(
             action="EXIT_ORDERS_PLACED",
@@ -1158,11 +1523,11 @@ class OrderExecutionService:
                 "target_price": target_px,
                 "stop_loss_price": sl_trigger,
                 "entry_price": entry,
+                "partial": bool(parent_meta.get("auto_exit_partial")),
             },
             user_id=user_id,
         )
 
-        parent_meta = execution.metadata_ or {}
         return {
             **self._trade_response_fields(execution, signal),
             "target_price": target_px,
@@ -1185,50 +1550,172 @@ class OrderExecutionService:
         from app.services.auto_exit import buy_broker_filled
 
         meta = dict(execution.metadata_ or {})
-        if meta.get("auto_exit_placed") or meta.get("leg") == LEG_SELL:
+        if meta.get("leg") == LEG_SELL:
+            return False
+        if meta.get("auto_exit_placed"):
+            meta["exit_last_error"] = (
+                "Target and stop-loss already placed — use Modify to change prices"
+            )
+            execution.metadata_ = meta
             return False
         if not manual and not buy_broker_filled(execution, meta):
             return False
 
         remaining = await self._remaining_sell_quantity(execution, meta)
         if remaining <= 0:
+            meta["exit_last_error"] = "Nothing left to sell — position already closed"
+            execution.metadata_ = meta
             return False
 
         buy_order_id = meta.get("buy_order_id") or execution.order_id
 
         target_resp: dict | None = None
         sl_resp: dict | None = None
+        target_error: str | None = None
+        sl_error: str | None = None
 
         if not meta.get("target_sell_order_id"):
             try:
+                from app.services.order_bridge import (
+                    create_app_order,
+                    mark_app_order_submitted,
+                    new_order_tag,
+                    upsert_broker_order,
+                )
+
+                target_tag = new_order_tag("TT")
+                target_app = await create_app_order(
+                    self._session,
+                    execution_id=execution.id,
+                    signal_id=execution.signal_id,
+                    instrument_key=execution.instrument_key,
+                    option_symbol=getattr(signal, "option_symbol", None),
+                    leg="sell",
+                    side="SELL",
+                    order_type="LIMIT",
+                    quantity=remaining,
+                    intent_price=target_px,
+                    exit_role="target",
+                    notes="exit_target",
+                    tag=target_tag,
+                )
                 target_resp = await self._order_service.place_limit_order(
                     instrument_key=execution.instrument_key,
                     quantity=remaining,
                     price=target_px,
                     transaction_type="SELL",
+                    tag=target_tag,
                 )
-            except UpstoxAPIError as exc:
-                logger.error("Target sell failed for %s: %s", execution.id, exc)
+                await mark_app_order_submitted(
+                    self._session, target_app, target_resp.get("order_id")
+                )
+                await upsert_broker_order(
+                    self._session,
+                    {
+                        "order_id": target_resp.get("order_id"),
+                        "status": target_resp.get("status"),
+                        "price": target_px,
+                        "quantity": remaining,
+                        "filled_quantity": 0,
+                        "pending_quantity": remaining,
+                        "order_type": "LIMIT",
+                        "transaction_type": "SELL",
+                        "tag": target_tag,
+                        "instrument_key": execution.instrument_key,
+                    },
+                    app_order=target_app,
+                    tag=target_tag,
+                )
+            except (UpstoxAPIError, OrderExecutionError) as exc:
+                target_error = (
+                    _friendly_upstox_error(exc)
+                    if isinstance(exc, UpstoxAPIError)
+                    else str(exc)
+                )
+                logger.error("Target sell failed for %s: %s", execution.id, target_error)
+            except Exception as exc:
+                target_error = str(exc)[:240]
+                logger.exception("Target sell failed for %s", execution.id)
         if not meta.get("sl_sell_order_id"):
             try:
+                from app.services.order_bridge import (
+                    create_app_order,
+                    mark_app_order_submitted,
+                    new_order_tag,
+                    upsert_broker_order,
+                )
+
+                sl_tag = new_order_tag("TS")
+                sl_app = await create_app_order(
+                    self._session,
+                    execution_id=execution.id,
+                    signal_id=execution.signal_id,
+                    instrument_key=execution.instrument_key,
+                    option_symbol=getattr(signal, "option_symbol", None),
+                    leg="sell",
+                    side="SELL",
+                    order_type="SL",
+                    quantity=remaining,
+                    intent_price=sl_trigger,
+                    trigger_price=sl_trigger,
+                    exit_role="sl",
+                    notes="exit_sl",
+                    tag=sl_tag,
+                )
                 sl_resp = await self._order_service.place_sl_order(
                     instrument_key=execution.instrument_key,
                     quantity=remaining,
                     trigger_price=sl_trigger,
                     limit_price=sl_trigger,
+                    tag=sl_tag,
                 )
-            except UpstoxAPIError as exc:
-                logger.error("SL sell failed for %s: %s", execution.id, exc)
+                await mark_app_order_submitted(
+                    self._session, sl_app, sl_resp.get("order_id")
+                )
+                await upsert_broker_order(
+                    self._session,
+                    {
+                        "order_id": sl_resp.get("order_id"),
+                        "status": sl_resp.get("status"),
+                        "price": sl_trigger,
+                        "trigger_price": sl_trigger,
+                        "quantity": remaining,
+                        "filled_quantity": 0,
+                        "pending_quantity": remaining,
+                        "order_type": "SL",
+                        "transaction_type": "SELL",
+                        "tag": sl_tag,
+                        "instrument_key": execution.instrument_key,
+                    },
+                    app_order=sl_app,
+                    tag=sl_tag,
+                )
+            except (UpstoxAPIError, OrderExecutionError) as exc:
+                sl_error = (
+                    _friendly_upstox_error(exc)
+                    if isinstance(exc, UpstoxAPIError)
+                    else str(exc)
+                )
+                logger.error("SL sell failed for %s: %s", execution.id, sl_error)
+            except Exception as exc:
+                sl_error = str(exc)[:240]
+                logger.exception("SL sell failed for %s", execution.id)
 
-        has_target = bool(meta.get("target_sell_order_id") or target_resp)
-        has_sl = bool(meta.get("sl_sell_order_id") or sl_resp)
+        has_target = bool(meta.get("target_sell_order_id") or (target_resp and target_resp.get("order_id")))
+        has_sl = bool(meta.get("sl_sell_order_id") or (sl_resp and sl_resp.get("order_id")))
         if not has_target and not has_sl:
+            errors = [e for e in (target_error, sl_error) if e]
+            meta["exit_last_error"] = "; ".join(errors) if errors else "Target and SL placement failed"
+            meta["exit_target_error"] = target_error
+            meta["exit_sl_error"] = sl_error
+            meta["status_detail"] = meta["exit_last_error"]
+            execution.metadata_ = meta
             return False
 
         target_exec = None
         sl_exec = None
 
-        if target_resp:
+        if target_resp and target_resp.get("order_id"):
             target_exec = await self._create_exit_child_execution(
                 parent=execution,
                 signal=signal,
@@ -1238,7 +1725,7 @@ class OrderExecutionService:
                 order_type_db="LIMIT_SELL",
                 price_type="limit",
             )
-        if sl_resp:
+        if sl_resp and sl_resp.get("order_id"):
             sl_exec = await self._create_exit_child_execution(
                 parent=execution,
                 signal=signal,
@@ -1249,13 +1736,13 @@ class OrderExecutionService:
                 price_type="sl",
             )
 
-        if target_resp:
+        if target_resp and target_resp.get("order_id"):
             meta["target_sell_order_id"] = target_resp.get("order_id")
             meta["sell_order_id"] = target_resp.get("order_id")
         if target_exec:
             meta["target_sell_execution_id"] = str(target_exec.id)
             meta["sell_execution_id"] = str(target_exec.id)
-        if sl_resp:
+        if sl_resp and sl_resp.get("order_id"):
             meta["sl_sell_order_id"] = sl_resp.get("order_id")
         if sl_exec:
             meta["sl_sell_execution_id"] = str(sl_exec.id)
@@ -1267,22 +1754,39 @@ class OrderExecutionService:
         meta["exit_sl_price"] = sl_trigger
         meta["target_price"] = target_px
         meta["sell_order_open"] = has_target or has_sl
+        if target_error:
+            meta["exit_target_error"] = target_error
+        else:
+            meta.pop("exit_target_error", None)
+        if sl_error:
+            meta["exit_sl_error"] = sl_error
+        else:
+            meta.pop("exit_sl_error", None)
+        if both_legs:
+            meta.pop("exit_last_error", None)
+        elif target_error or sl_error:
+            meta["exit_last_error"] = "; ".join(
+                e for e in (target_error, sl_error) if e
+            )
 
         meta["phase"] = PHASE_AWAITING_SELL
         label = "Exit" if manual else "Auto exit"
-        meta["status_detail"] = (
-            f"{label}: target ₹{target_px:.2f}, SL ₹{sl_trigger:.2f}"
-            if both_legs
-            else (
-                f"Target ₹{target_px:.2f} placed (SL pending)"
-                if has_target and not has_sl
-                else (
-                    f"SL ₹{sl_trigger:.2f} placed (target pending)"
-                    if has_sl and not has_target
-                    else f"{label} partial — retry pending"
-                )
+        if both_legs:
+            meta["status_detail"] = (
+                f"{label}: target ₹{target_px:.2f}, SL ₹{sl_trigger:.2f}"
             )
-        )
+        elif has_target and not has_sl:
+            meta["status_detail"] = (
+                f"Target ₹{target_px:.2f} placed"
+                + (f" (SL failed: {sl_error})" if sl_error else " (SL pending)")
+            )
+        elif has_sl and not has_target:
+            meta["status_detail"] = (
+                f"SL ₹{sl_trigger:.2f} placed"
+                + (f" (target failed: {target_error})" if target_error else " (target pending)")
+            )
+        else:
+            meta["status_detail"] = f"{label} partial — retry pending"
         execution.metadata_ = meta
         execution.status = "awaiting_sell"
 
@@ -1308,6 +1812,9 @@ class OrderExecutionService:
                 "sl_order_id": meta.get("sl_sell_order_id"),
                 "quantity": remaining,
                 "manual": manual,
+                "partial": not both_legs,
+                "target_error": target_error,
+                "sl_error": sl_error,
             },
         )
 
@@ -1334,7 +1841,8 @@ class OrderExecutionService:
             sl_trigger,
             both_legs,
         )
-        return both_legs
+        # Persist any successful leg — do not require both for "success".
+        return True
 
     async def place_auto_exit_orders(
         self,
@@ -2291,16 +2799,22 @@ class OrderExecutionService:
 
         dir_enum = Direction(direction)
         services = create_services()
-        settings = get_settings()
-        market_data = services["market_data"]
         option_resolver = services["option_resolver"]
 
-        quotes = await market_data.get_quote([settings.nifty_instrument_key])
-        nifty_quote = resolve_quote(quotes, settings.nifty_instrument_key)
-        if not nifty_quote:
-            raise OrderExecutionError("NIFTY quote unavailable")
+        nifty_ltp = await self._resolve_nifty_spot(breakout_price)
+        if nifty_ltp <= 0:
+            err = "NIFTY quote unavailable"
+            await self._record_failed_manual_buy(
+                error=err,
+                instrument_key=instrument_key,
+                option_symbol=option_symbol,
+                direction=direction,
+                quantity=quantity,
+                user_id=user_id,
+            )
+            raise OrderExecutionError(err)
 
-        ce, pe = await option_resolver.resolve_itm_options(nifty_quote.ltp)
+        ce, pe = await option_resolver.resolve_itm_options(nifty_ltp)
         option = ce if dir_enum == Direction.CE else pe
 
         if instrument_key and option_symbol:
@@ -2315,9 +2829,9 @@ class OrderExecutionService:
                     option.option_symbol, option.instrument_key,
                 )
                 try:
-                    option_quotes = await market_data.get_quote([instrument_key])
-                    opt_quote = resolve_quote(option_quotes, instrument_key)
-                    premium = float(opt_quote.ltp) if opt_quote and opt_quote.ltp else 0
+                    premium = await self._resolve_instrument_ltp(
+                        instrument_key, fallback=0.0, allow_rest=True
+                    )
                 except Exception:
                     premium = 0
                 if premium <= 0:
@@ -2352,31 +2866,99 @@ class OrderExecutionService:
             setup_low=setup_low,
             breakout_price=breakout_price,
         )
-        if await self._signal_repo.has_pending_buy_for_nifty_setup(nifty_setup.id):
+        if setup_id and (
+            nifty_setup.asset_type != AssetType.NIFTY
+            or nifty_setup.status != SetupStatus.CONFIRMED
+        ):
             raise OrderExecutionError(
-                "A buy order is already pending for this trade setup"
+                "NIFTY breakout must be confirmed before buying"
             )
-        if await self._signal_repo.has_buy_for_nifty_setup(nifty_setup.id):
-            raise OrderExecutionError("Buy already placed for this trade setup")
 
-        option_setup = TradeSetup(
-            direction=dir_enum,
-            asset_type=AssetType.OPTION,
-            symbol=option.option_symbol,
-            instrument_key=option.instrument_key,
-            timeframe=timeframe,
-            setup_high=entry,
-            setup_low=entry,
-            candle_count=3,
-            status=SetupStatus.CONFIRMED,
-            confirmed_at=datetime.utcnow(),
-        )
-        await self._setup_repo.save(option_setup)
+        if await self._signal_repo.has_pending_buy_for_nifty_setup(nifty_setup.id):
+            err = "A buy order is already pending for this trade setup"
+            await self._record_failed_manual_buy(
+                error=err,
+                instrument_key=option.instrument_key,
+                option_symbol=option.option_symbol,
+                direction=direction,
+                quantity=quantity,
+                user_id=user_id,
+            )
+            raise OrderExecutionError(err)
+        if await self._signal_repo.has_buy_for_nifty_setup(nifty_setup.id):
+            err = "Buy already placed for this trade setup"
+            await self._record_failed_manual_buy(
+                error=err,
+                instrument_key=option.instrument_key,
+                option_symbol=option.option_symbol,
+                direction=direction,
+                quantity=quantity,
+                user_id=user_id,
+            )
+            raise OrderExecutionError(err)
+        if await self._signal_repo.has_buy_for_equivalent_nifty_setup(
+            nifty_setup.direction,
+            nifty_setup.timeframe,
+            nifty_setup.setup_high,
+            nifty_setup.setup_low,
+            confirmed_at=nifty_setup.confirmed_at,
+        ):
+            err = "Buy already placed for this breakout setup"
+            await self._record_failed_manual_buy(
+                error=err,
+                instrument_key=option.instrument_key,
+                option_symbol=option.option_symbol,
+                direction=direction,
+                quantity=quantity,
+                user_id=user_id,
+            )
+            raise OrderExecutionError(err)
+        if option.instrument_key and await self._signal_repo.has_buy_for_instrument_today(
+            option.instrument_key
+        ):
+            err = "Open buy already exists for this option — wait for Target/SL to finish"
+            await self._record_failed_manual_buy(
+                error=err,
+                instrument_key=option.instrument_key,
+                option_symbol=option.option_symbol,
+                direction=direction,
+                quantity=quantity,
+                user_id=user_id,
+            )
+            raise OrderExecutionError(err)
+
+        option_setup: TradeSetup | None = None
+        if setup_id:
+            option_setup = await self._find_confirmed_option_setup(
+                direction=dir_enum,
+                timeframe=timeframe,
+                instrument_key=instrument_key or option.instrument_key,
+                option_symbol=option.option_symbol,
+                nifty_setup=nifty_setup,
+            )
+            if option_setup is None:
+                raise OrderExecutionError(
+                    "Related ITM option breakout must be confirmed before buying"
+                )
+        else:
+            option_setup = TradeSetup(
+                direction=dir_enum,
+                asset_type=AssetType.OPTION,
+                symbol=option.option_symbol,
+                instrument_key=option.instrument_key,
+                timeframe=timeframe,
+                setup_high=entry,
+                setup_low=entry,
+                candle_count=3,
+                status=SetupStatus.CONFIRMED,
+                confirmed_at=datetime.utcnow(),
+            )
+            await self._setup_repo.save(option_setup)
 
         signal = TradeSignal(
             direction=dir_enum,
             timeframe=timeframe,
-            nifty_value=nifty_quote.ltp,
+            nifty_value=nifty_ltp,
             option_symbol=option.option_symbol,
             instrument_key=option.instrument_key,
             option_premium=entry,
@@ -2409,6 +2991,72 @@ class OrderExecutionService:
             force=True,
         )
         return result
+
+    async def _find_confirmed_option_setup(
+        self,
+        *,
+        direction: Direction,
+        timeframe: str,
+        instrument_key: str,
+        option_symbol: str,
+        nifty_setup: TradeSetup | None = None,
+    ) -> TradeSetup | None:
+        """Resolve a confirmed ITM option setup from DB or today's candle scan."""
+        from app.infrastructure.upstox.instrument_keys import normalize_instrument_key
+        from app.infrastructure.database.repositories.candle_repository import (
+            OptionCandleRepository,
+        )
+        from app.services.auto_buy_checklist import matching_option_setup
+        from app.services.candle_service import filter_session_candles
+        from app.services.market_session import get_dual_chart_sessions
+        from app.services.setup_scanner import (
+            option_rows_to_candles,
+            scan_option_setups_from_candles,
+        )
+
+        requested_key = normalize_instrument_key(instrument_key)
+        for candidate in await self._setup_repo.get_active_setups(timeframe):
+            if (
+                candidate.asset_type == AssetType.OPTION
+                and candidate.direction == direction
+                and candidate.status == SetupStatus.CONFIRMED
+                and candidate.instrument_key
+                and normalize_instrument_key(candidate.instrument_key) == requested_key
+            ):
+                return candidate
+
+        dual = get_dual_chart_sessions()
+        rows = await OptionCandleRepository(self._session).get_candles(
+            instrument_key, timeframe, limit=500
+        )
+        candles = filter_session_candles(
+            option_rows_to_candles(rows), dual.current
+        )
+        scanned = scan_option_setups_from_candles(
+            candles,
+            timeframe,
+            symbol=option_symbol,
+            instrument_key=instrument_key,
+        )
+        if not scanned:
+            return None
+
+        matched = (
+            matching_option_setup(nifty_setup, scanned)
+            if nifty_setup is not None
+            else None
+        )
+        if matched is None:
+            dir_matches = [s for s in scanned if s.direction == direction]
+            if not dir_matches:
+                return None
+            matched = max(
+                dir_matches,
+                key=lambda s: s.confirmed_at or s.detected_at,
+            )
+
+        await self._setup_repo.save(matched)
+        return matched
 
     async def _ensure_nifty_setup(
         self,

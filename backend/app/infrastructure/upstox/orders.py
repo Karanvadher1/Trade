@@ -62,16 +62,20 @@ class UpstoxOrderService:
         product: str | None = None,
         *,
         reference_price: float | None = None,
+        tag: str | None = None,
     ) -> dict:
         self._ensure_orders_allowed()
         product_code = self._order_product(product)
+        order_tag = tag or "trade_alert_system"
         if is_paper_trading():
-            return self._mock_order(
+            result = self._mock_order(
                 instrument_key,
                 quantity,
                 transaction_type,
                 fill_price=reference_price,
             )
+            result["tag"] = order_tag
+            return result
 
         if not self._client._access_token:
             raise OrderExecutionError("Upstox not authenticated — cannot place live orders")
@@ -81,7 +85,7 @@ class UpstoxOrderService:
             "product": product_code,
             "validity": "DAY",
             "price": 0,
-            "tag": "trade_alert_system",
+            "tag": order_tag,
             "instrument_token": instrument_key,
             "order_type": "MARKET",
             "transaction_type": transaction_type,
@@ -110,6 +114,7 @@ class UpstoxOrderService:
             "instrument_key": instrument_key,
             "quantity": quantity,
             "transaction_type": transaction_type,
+            "tag": order_tag,
             "raw_response": response,
         }
         if placement_warning:
@@ -123,15 +128,20 @@ class UpstoxOrderService:
         trigger_price: Decimal | float,
         limit_price: Decimal | float | None = None,
         product: str | None = None,
+        *,
+        tag: str | None = None,
     ) -> dict:
         """Stop-loss sell — triggers when LTP falls to trigger_price."""
         self._ensure_orders_allowed()
         product_code = self._order_product(product)
         trigger = float(trigger_price)
         limit = float(limit_price if limit_price is not None else trigger_price)
+        order_tag = tag or "trade_alert_system"
 
         if is_paper_trading():
-            return self._mock_sl_order(instrument_key, quantity, trigger, limit)
+            result = self._mock_sl_order(instrument_key, quantity, trigger, limit)
+            result["tag"] = order_tag
+            return result
 
         if not self._client._access_token:
             raise OrderExecutionError("Upstox not authenticated — cannot place live orders")
@@ -141,7 +151,7 @@ class UpstoxOrderService:
             "product": product_code,
             "validity": "DAY",
             "price": limit,
-            "tag": "trade_alert_system",
+            "tag": order_tag,
             "instrument_token": instrument_key,
             "order_type": "SL",
             "transaction_type": "SELL",
@@ -175,15 +185,20 @@ class UpstoxOrderService:
         price: Decimal | float,
         transaction_type: str = "BUY",
         product: str | None = None,
+        *,
+        tag: str | None = None,
     ) -> dict:
         """Regular LIMIT order — can be modified or cancelled while pending."""
         self._ensure_orders_allowed()
         product_code = self._order_product(product)
         limit_price = float(price)
         tx = transaction_type.upper()
+        order_tag = tag or "trade_alert_system"
 
         if is_paper_trading():
-            return self._mock_limit_order(instrument_key, quantity, limit_price, tx)
+            result = self._mock_limit_order(instrument_key, quantity, limit_price, tx)
+            result["tag"] = order_tag
+            return result
 
         if not self._client._access_token:
             raise OrderExecutionError("Upstox not authenticated — cannot place live orders")
@@ -193,7 +208,7 @@ class UpstoxOrderService:
             "product": product_code,
             "validity": "DAY",
             "price": limit_price,
-            "tag": "trade_alert_system",
+            "tag": order_tag,
             "instrument_token": instrument_key,
             "order_type": "LIMIT",
             "transaction_type": tx,
@@ -228,6 +243,7 @@ class UpstoxOrderService:
             "order_type": f"LIMIT_{tx}",
             "transaction_type": tx,
             "phase": phase,
+            "tag": order_tag,
             "raw_response": response,
         }
         if placement_warning:
@@ -917,8 +933,8 @@ class UpstoxOrderService:
             "status": "filled",
             "instrument_key": instrument_key,
             "quantity": quantity,
-            "price": Decimal(str(fill_price)),
-            "entry_price": fill_price if tx == "BUY" else None,
+            "price": float(fill_price),
+            "entry_price": float(fill_price) if tx == "BUY" else None,
             "transaction_type": transaction_type,
             "order_type": "MARKET_BUY" if tx == "BUY" else "MARKET_SELL",
             "phase": "awaiting_sell" if tx == "BUY" else "complete",

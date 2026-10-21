@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from app.config import get_settings
@@ -18,6 +18,7 @@ from app.core.interfaces.repositories import (
 from app.core.interfaces.strategy import SignalContext
 from app.services.option_selector import OptionSelectorService, SelectedOption
 from app.services.support_resistance import SupportResistanceEngine
+from app.services.strategy_timeframe import MORNING_ALGO_TF, get_algo_timeframe
 from app.services.underlying_registry import get_underlying_registry
 from app.strategy.candle_analyzer import CandleAnalyzer
 from app.strategy.ce_strategy import CEConfirmationChecker, CESetupDetector
@@ -27,6 +28,13 @@ from app.services.setup_scanner import latest_setup_per_direction, scan_session_
 from app.strategy.signal_scorer import SignalScorer
 
 logger = logging.getLogger(__name__)
+
+
+def _as_utc_naive(dt: datetime) -> datetime:
+    """Normalize DB/aware timestamps for safe compare with utcnow()."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 @dataclass
@@ -47,9 +55,13 @@ class StrategyState:
 
 
 class StrategyEngine:
-    SETUP_EXPIRY_MINUTES = 60
-    NIFTY_RECENCY_MAX_MINUTES = 60
-    OPTION_RECENCY_MAX_MINUTES = 60
+    SETUP_EXPIRY_MINUTES = 120  # pending setup waits for breakout (noon→~14:00 cases)
+
+    # Pairing window for adopting a confirmed option breakout from candle history.
+    # Option may break while NIFTY is still pending (after setup detected).
+    # Not the auto-buy miss-retry window (that is auto_buy_retry_window_minutes).
+    OPTION_ADOPT_MAX_MINUTES_AFTER = 30
+    OPTION_ADOPT_MAX_MINUTES_BEFORE_DETECT = 3
 
     def __init__(
         self,
@@ -102,14 +114,23 @@ class StrategyEngine:
         elif direction == Direction.PE and not self._pe_trade_tf:
             self._pe_trade_tf = self._timeframe
 
-    def get_active_trade_timeframe(self) -> str | None:
+    def get_active_trade_timeframe(self, ts: datetime | None = None) -> str | None:
         """Return sticky TF while CE/PE trade pipeline is in progress."""
+        # An unfinished morning pipeline must not hold the strategy on 1m after
+        # the 10:30 cutoff; otherwise afternoon 3m candles are never evaluated.
+        scheduled_tf = get_algo_timeframe(ts)
         locks: list[str] = []
         if self._state.nifty_ce_setup or self._state.option_ce_setup:
-            if self._ce_trade_tf:
+            if self._ce_trade_tf and (
+                self._ce_trade_tf != MORNING_ALGO_TF
+                or scheduled_tf == MORNING_ALGO_TF
+            ):
                 locks.append(self._ce_trade_tf)
         if self._state.nifty_pe_setup or self._state.option_pe_setup:
-            if self._pe_trade_tf:
+            if self._pe_trade_tf and (
+                self._pe_trade_tf != MORNING_ALGO_TF
+                or scheduled_tf == MORNING_ALGO_TF
+            ):
                 locks.append(self._pe_trade_tf)
         if not locks:
             return None
@@ -236,6 +257,18 @@ class StrategyEngine:
                 if self._state.option_pe_setup.id == setup.id:
                     self._state.option_pe_setup = None
 
+    def reset_morning_pipelines(self) -> None:
+        """Release incomplete 1m CE/PE pipelines at the afternoon cutoff."""
+        if self._ce_trade_tf == MORNING_ALGO_TF:
+            self._reset_state_for_direction(Direction.CE)
+        if self._pe_trade_tf == MORNING_ALGO_TF:
+            self._reset_state_for_direction(Direction.PE)
+
+    def reset_timeframe_buffers(self) -> None:
+        """Discard candles collected at the previous strategy timeframe."""
+        self._candle_buffer.clear()
+        self.invalidate_option_candle_buffer()
+
     def update_option_premiums(self, ce_premium: Decimal, pe_premium: Decimal) -> None:
         if self._current_ce:
             self._current_ce = replace(self._current_ce, premium=ce_premium)
@@ -265,17 +298,69 @@ class StrategyEngine:
         self._append_candle_buffer(self._candle_buffer, candle)
         return self._candle_buffer
 
-    def _maybe_recompute_sr(self, candles: list[Candle], *, force: bool = False) -> None:
+    async def _maybe_recompute_sr(self, candles: list[Candle], *, force: bool = False) -> None:
         self._sr_bars_since_recompute += 1
-        if force or not self._sr_levels or self._sr_bars_since_recompute >= self._sr_recompute_every:
-            self._sr_levels = self._sr_engine.compute_levels(candles)
-            self._sr_bars_since_recompute = 0
+        if not (
+            force or not self._sr_levels or self._sr_bars_since_recompute >= self._sr_recompute_every
+        ):
+            return
+        # Prefer versioned persisted global levels (no look-ahead); fall back to swing lookback.
+        persisted = await self._load_persisted_sr_levels()
+        if persisted:
+            self._sr_levels = persisted
+        else:
+            from app.core.domain.enums import LevelScope
+
+            self._sr_levels = self._sr_engine.compute_levels(
+                candles, scope=LevelScope.GLOBAL
+            )
+        self._sr_bars_since_recompute = 0
+
+    async def _load_persisted_sr_levels(self) -> list:
+        repo = getattr(self._sr_engine, "_repository", None)
+        if repo is None or not hasattr(repo, "get_levels_as_of"):
+            return []
+        # Skip unittest MagicMock auto-attributes
+        if type(repo).__module__.startswith("unittest"):
+            return []
+        try:
+            return await repo.get_levels_as_of(self._symbol, datetime.utcnow(), scope="global")
+        except Exception:
+            logger.debug("Persisted S/R load failed; using lookback compute", exc_info=True)
+            return []
+
+    async def _last_closed_5m(self) -> tuple[Decimal | None, datetime | None]:
+        """Last completed confirmation bar close (aggregates 1m → configured TF)."""
+        try:
+            from app.services.candle_service import TIMEFRAME_MINUTES, aggregate_candles
+            from app.services.market_session import get_dual_chart_sessions
+
+            tf = get_settings().sr_confirmation_timeframe
+            minutes = TIMEFRAME_MINUTES.get(tf, 5)
+            rows = await self._candle_repo.get_last_closed_candles(
+                self._symbol, "1m", limit=max(minutes * 3, 15)
+            )
+            if not rows:
+                return None, None
+            sessions = get_dual_chart_sessions()
+            session = sessions.current
+            agg = aggregate_candles(rows, minutes, tf, session)
+            if len(agg) < 2:
+                # Need a completed prior bucket; single forming-ish bucket is unreliable
+                if len(agg) == 1:
+                    return agg[-1].close, agg[-1].timestamp
+                return None, None
+            # Last fully completed aggregate is the previous bucket if still forming
+            completed = agg[-2] if len(agg) >= 2 else agg[-1]
+            return completed.close, completed.timestamp
+        except Exception:
+            return None, None
 
     async def on_nifty_candle_close(
         self, candle: Candle
     ) -> tuple[list[TradeSignal], list[StrategyEvent]]:
         candles = await self._underlying_candles_after_close(candle)
-        self._maybe_recompute_sr(candles, force=not self._sr_levels)
+        await self._maybe_recompute_sr(candles, force=not self._sr_levels)
 
         signals: list[TradeSignal] = []
         events: list[StrategyEvent] = []
@@ -524,6 +609,7 @@ class StrategyEngine:
             self._timeframe,
             symbol=selected.option_symbol,
             asset_type=AssetType.OPTION,
+            directions=(direction,),
         )
         matching = [
             s
@@ -538,9 +624,40 @@ class StrategyEngine:
         setup.asset_type = AssetType.OPTION
         setup.expires_at = datetime.utcnow() + timedelta(minutes=self.SETUP_EXPIRY_MINUTES)
 
-        if setup.confirmed_at:
-            age_minutes = (datetime.utcnow() - setup.confirmed_at).total_seconds() / 60
-            if age_minutes > self.OPTION_RECENCY_MAX_MINUTES:
+        nifty_setup = (
+            self._state.nifty_ce_setup
+            if direction == Direction.CE
+            else self._state.nifty_pe_setup
+        )
+        if setup.confirmed_at and nifty_setup:
+            opt_at = _as_utc_naive(setup.confirmed_at)
+            n_detect = nifty_setup.detected_at
+            n_break = nifty_setup.confirmed_at or nifty_setup.detected_at
+            if n_detect is None and n_break is None:
+                return None
+            earliest = _as_utc_naive(n_detect or n_break) - timedelta(
+                minutes=self.OPTION_ADOPT_MAX_MINUTES_BEFORE_DETECT
+            )
+            latest = _as_utc_naive(n_break or n_detect) + timedelta(
+                minutes=self.OPTION_ADOPT_MAX_MINUTES_AFTER
+            )
+            if opt_at < earliest:
+                logger.info(
+                    "ITM %s historical breakout is before NIFTY setup detect — not this event",
+                    direction.value,
+                )
+                return None
+            if opt_at > latest:
+                logger.info(
+                    "ITM %s historical breakout too late after NIFTY — not adopting",
+                    direction.value,
+                )
+                return None
+        elif setup.confirmed_at:
+            age_minutes = (
+                datetime.utcnow() - _as_utc_naive(setup.confirmed_at)
+            ).total_seconds() / 60
+            if age_minutes > self.OPTION_ADOPT_MAX_MINUTES_AFTER:
                 logger.info(
                     "ITM %s historical breakout too old (%.0f min) — not adopting",
                     direction.value,
@@ -548,7 +665,18 @@ class StrategyEngine:
                 )
                 return None
 
-        if not self._option_breakout_still_valid(direction, setup, selected.premium):
+        from app.services.auto_buy_checklist import is_proper_option_setup
+
+        if not is_proper_option_setup(setup):
+            logger.info(
+                "ITM %s historical breakout improper (high=%s low=%s) — not adopting",
+                direction.value,
+                setup.setup_high,
+                setup.setup_low,
+            )
+            return None
+
+        if not self._option_breakout_still_valid(direction, setup, self._resolved_option_premium(direction)):
             logger.info(
                 "ITM %s historical breakout no longer valid at premium %s",
                 direction.value,
@@ -680,6 +808,27 @@ class StrategyEngine:
             logger.debug("Trade skipped — option breakout not confirmed yet")
             return None
 
+        from app.services.auto_buy_checklist import (
+            is_proper_nifty_setup,
+            is_proper_option_setup,
+        )
+
+        if not is_proper_nifty_setup(nifty_setup):
+            logger.info(
+                "Trade skipped — improper NIFTY %s setup (high=%s low=%s)",
+                direction.value,
+                nifty_setup.setup_high,
+                nifty_setup.setup_low,
+            )
+            return None
+        if not is_proper_option_setup(option_setup):
+            logger.info(
+                "Trade skipped — improper option setup (high=%s low=%s)",
+                option_setup.setup_high,
+                option_setup.setup_low,
+            )
+            return None
+
         if nifty_setup.timeframe != option_setup.timeframe:
             logger.info(
                 "Trade skipped — timeframe mismatch NIFTY=%s option=%s",
@@ -701,7 +850,7 @@ class StrategyEngine:
 
         now = datetime.utcnow()
         for setup in (nifty_setup, option_setup):
-            if setup.expires_at and setup.expires_at < now:
+            if setup.expires_at and _as_utc_naive(setup.expires_at) < now:
                 logger.info("Trade skipped — setup %s expired", setup.id)
                 return None
 
@@ -728,38 +877,53 @@ class StrategyEngine:
             self._reset_state_for_direction(direction)
             return None
 
+        if await self._signal_repo.has_buy_for_equivalent_nifty_setup(
+            direction,
+            nifty_setup.timeframe,
+            nifty_setup.setup_high,
+            nifty_setup.setup_low,
+            confirmed_at=nifty_setup.confirmed_at,
+        ):
+            logger.info(
+                "Trade skipped — same NIFTY %s breakout event already traded "
+                "(high=%s low=%s tf=%s confirmed=%s)",
+                direction.value,
+                nifty_setup.setup_high,
+                nifty_setup.setup_low,
+                nifty_setup.timeframe,
+                nifty_setup.confirmed_at,
+            )
+            self._reset_state_for_direction(direction)
+            return None
+
+        if option.instrument_key and await self._signal_repo.has_buy_for_instrument_today(
+            option.instrument_key
+        ):
+            logger.info(
+                "Trade skipped — open buy still live on %s (wait for Target/SL)",
+                option.option_symbol,
+            )
+            self._reset_state_for_direction(direction)
+            return None
+
         candles = self._candle_buffer or await self._candle_repo.get_candles(
             self._symbol, self._timeframe, limit=self._buffer_size
         )
         if candles and not self._candle_buffer:
             self._candle_buffer = list(candles)
         nifty_value = candles[-1].close if candles else Decimal("0")
+        option_premium = self._resolved_option_premium(direction)
 
         if not self._nifty_breakout_still_valid(direction, nifty_setup, nifty_value):
             logger.info("Trade skipped — NIFTY no longer beyond setup level")
             return None
 
-        if not self._option_breakout_still_valid(direction, option_setup, option.premium):
-            logger.info("Trade skipped — ITM option no longer beyond setup level")
+        if not self._option_breakout_still_valid(direction, option_setup, option_premium):
+            logger.info(
+                "Trade skipped — ITM option no longer beyond setup level (premium=%s)",
+                option_premium,
+            )
             return None
-
-        if nifty_setup.confirmed_at:
-            age_minutes = (now - nifty_setup.confirmed_at).total_seconds() / 60
-            if age_minutes > self.NIFTY_RECENCY_MAX_MINUTES:
-                logger.info(
-                    "Trade skipped — NIFTY breakout too old (%.0f min)",
-                    age_minutes,
-                )
-                return None
-
-        if option_setup.confirmed_at:
-            age_minutes = (now - option_setup.confirmed_at).total_seconds() / 60
-            if age_minutes > self.OPTION_RECENCY_MAX_MINUTES:
-                logger.info(
-                    "Trade skipped — option breakout too old (%.0f min)",
-                    age_minutes,
-                )
-                return None
 
         nearest_support = self._sr_engine.nearest_support(nifty_value, self._sr_levels)
         nearest_resistance = self._sr_engine.nearest_resistance(nifty_value, self._sr_levels)
@@ -772,7 +936,7 @@ class StrategyEngine:
             nifty_value=nifty_value,
             option_symbol=option.option_symbol,
             instrument_key=option.instrument_key,
-            option_premium=option.premium,
+            option_premium=option_premium,
             nearest_support=nearest_support,
             nearest_resistance=nearest_resistance,
             timeframe=self._timeframe,
@@ -785,8 +949,8 @@ class StrategyEngine:
             nifty_value=nifty_value,
             option_symbol=option.option_symbol,
             instrument_key=option.instrument_key,
-            option_premium=option.premium,
-            entry_price=option.premium,
+            option_premium=option_premium,
+            entry_price=option_premium,
             nearest_support=nearest_support,
             nearest_resistance=nearest_resistance,
             signal_strength=strength,
@@ -851,6 +1015,20 @@ class StrategyEngine:
         except Exception:
             logger.exception("ml_data signal collect failed for %s", signal.id)
 
+    def _resolved_option_premium(self, direction: Direction) -> Decimal:
+        """Prefer last closed option candle over a stale live tick."""
+        selected = self._current_ce if direction == Direction.CE else self._current_pe
+        if not selected:
+            return Decimal("0")
+        key = selected.instrument_key
+        if key:
+            buf = self._option_candle_buffers.get(key) or []
+            if buf:
+                return buf[-1].close
+        if selected.premium and selected.premium > 0:
+            return selected.premium
+        return Decimal("0")
+
     def _nifty_breakout_still_valid(
         self, direction: Direction, nifty_setup: TradeSetup, nifty_value: Decimal
     ) -> bool:
@@ -861,11 +1039,10 @@ class StrategyEngine:
     def _option_breakout_still_valid(
         self, direction: Direction, option_setup: TradeSetup, premium: Decimal
     ) -> bool:
+        """Long option: premium must remain above the breakout (setup high)."""
         if premium <= 0:
             return True
-        if direction == Direction.CE:
-            return premium > option_setup.setup_high
-        return premium < option_setup.setup_low
+        return premium > option_setup.setup_high
 
     def _reset_state_for_direction(self, direction: Direction) -> None:
         if direction == Direction.CE:

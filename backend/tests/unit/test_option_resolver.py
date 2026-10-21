@@ -108,3 +108,30 @@ class TestOptionResolver:
             [{"expiry": "2026-06-05"}, {"expiry": "2026-06-10"}, {"expiry": "2026-06-17"}]
         )
         assert expiry == "2026-06-10"
+
+    @pytest.mark.asyncio
+    async def test_chain_grid_strike_sections_relative_to_spot(self, resolver):
+        """below_spot / above_spot must match strike vs NIFTY — not inverted."""
+        service, _ = resolver
+        spot = Decimal("24610")
+        grid = await service.resolve_option_chain_grid(spot, depth=3)
+
+        for row in grid["below_spot"]:
+            assert row["strike"] < float(spot)
+        for row in grid["above_spot"]:
+            assert row["strike"] > float(spot)
+
+        below_strikes = [r["strike"] for r in grid["below_spot"]]
+        above_strikes = [r["strike"] for r in grid["above_spot"]]
+        assert below_strikes == sorted(below_strikes)
+        assert above_strikes == sorted(above_strikes)
+        for row in grid["below_spot"]:
+            if row.get("ce"):
+                assert row["ce"]["moneyness"] == "itm"
+            if row.get("pe"):
+                assert row["pe"]["moneyness"] == "otm"
+        for row in grid["above_spot"]:
+            if row.get("ce"):
+                assert row["ce"]["moneyness"] == "otm"
+            if row.get("pe"):
+                assert row["pe"]["moneyness"] == "itm"

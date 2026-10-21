@@ -30,6 +30,15 @@ def _active_signal() -> TradeSignal:
     )
 
 
+def _clear_setup_buy_guards(signal_repo: AsyncMock) -> None:
+    signal_repo.has_buy_for_nifty_setup.return_value = False
+    signal_repo.has_buy_for_setup_pair.return_value = False
+    signal_repo.has_buy_for_equivalent_nifty_setup.return_value = False
+    signal_repo.has_buy_for_instrument_today.return_value = False
+    signal_repo.has_buy_for_signal.return_value = False
+    signal_repo.has_buy_for_signal.return_value = False
+
+
 @pytest.mark.asyncio
 async def test_execute_order_blocks_rapid_buy():
     signal = _active_signal()
@@ -38,7 +47,7 @@ async def test_execute_order_blocks_rapid_buy():
     signal_repo.seconds_since_last_buy.return_value = 5.0
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
-    signal_repo.has_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
 
     service = OrderExecutionService(
         signal_repo=signal_repo,
@@ -62,7 +71,34 @@ async def test_execute_order_blocks_duplicate_setup():
     signal_repo.seconds_since_last_buy.return_value = None
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
     signal_repo.has_buy_for_setup_pair.return_value = True
+
+    service = OrderExecutionService(
+        signal_repo=signal_repo,
+        setup_repo=AsyncMock(),
+        order_service=AsyncMock(),
+        risk_manager=MagicMock(),
+        audit_repo=AsyncMock(),
+        session=AsyncMock(),
+        lot_size_service=LotSizeService(FakeMarketData([])),
+    )
+
+    with pytest.raises(OrderExecutionError, match="trade setup"):
+        await service.execute_order(signal.id, price_type="market", confirmed=True)
+
+
+@pytest.mark.asyncio
+async def test_execute_order_blocks_completed_nifty_setup_reentry():
+    """Completed round-trip must still block another buy on the same setup."""
+    signal = _active_signal()
+    signal_repo = AsyncMock()
+    signal_repo.get_by_id.return_value = signal
+    signal_repo.seconds_since_last_buy.return_value = None
+    signal_repo.has_pending_buy_for_signal.return_value = False
+    signal_repo.has_pending_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
+    signal_repo.has_buy_for_nifty_setup.return_value = True
 
     service = OrderExecutionService(
         signal_repo=signal_repo,
@@ -86,7 +122,7 @@ async def test_execute_order_blocks_pending_setup():
     signal_repo.seconds_since_last_buy.return_value = None
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = True
-    signal_repo.has_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
 
     service = OrderExecutionService(
         signal_repo=signal_repo,
@@ -110,7 +146,7 @@ async def test_execute_order_blocks_pending_signal():
     signal_repo.seconds_since_last_buy.return_value = None
     signal_repo.has_pending_buy_for_signal.return_value = True
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
-    signal_repo.has_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
 
     service = OrderExecutionService(
         signal_repo=signal_repo,
@@ -134,7 +170,7 @@ async def test_execute_order_allows_different_setup():
     signal_repo.seconds_since_last_buy.return_value = 120.0
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
-    signal_repo.has_buy_for_setup_pair.return_value = False
+    _clear_setup_buy_guards(signal_repo)
     signal_repo.count_today_buy_executions.return_value = 0
     signal_repo.sum_today_pnl.return_value = 0.0
 
@@ -146,9 +182,12 @@ async def test_execute_order_allows_different_setup():
         "sandbox": True,
     }
 
+    setup_repo = AsyncMock()
+    setup_repo.get_by_id.return_value = None
+
     service = OrderExecutionService(
         signal_repo=signal_repo,
-        setup_repo=AsyncMock(),
+        setup_repo=setup_repo,
         order_service=order_service,
         risk_manager=MagicMock(),
         audit_repo=AsyncMock(),
@@ -162,10 +201,21 @@ async def test_execute_order_allows_different_setup():
     ), patch(
         "app.services.order_execution.broadcast_order_executed",
         new_callable=AsyncMock,
+    ), patch(
+        "app.services.order_bridge.create_app_order",
+        new_callable=AsyncMock,
+        return_value=MagicMock(tag="TATEST"),
+    ), patch(
+        "app.services.order_bridge.upsert_broker_order",
+        new_callable=AsyncMock,
     ), patch.object(
         service,
         "_resolve_instrument_ltp",
         new=AsyncMock(return_value=120.0),
+    ), patch.object(
+        service,
+        "_retire_traded_setups",
+        new_callable=AsyncMock,
     ):
         result = await service.execute_order(
             signal.id,

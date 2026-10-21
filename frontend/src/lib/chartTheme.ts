@@ -3,6 +3,10 @@ import type { Theme } from "@/stores/themeStore";
 /** Natural leaf green for bullish candles and CE breakout lines. */
 export const CANDLE_UP_COLOR = "#4F7942";
 
+/** Brighter badge colors for the live price + countdown popup (white text contrast). */
+export const LIVE_LABEL_UP = "#3f8f3a";
+export const LIVE_LABEL_DOWN = "#e11d48";
+
 export interface ChartColors {
   background: string;
   text: string;

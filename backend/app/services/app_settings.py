@@ -22,6 +22,8 @@ def default_settings_response() -> SettingsResponse:
         market_close_time=app.market_close_time,
         target_points=app.default_target_points,
         stop_loss_points=app.default_stop_loss_points,
+        sr_min_setup_sr_gap_points=app.sr_min_setup_sr_gap_points,
+        sr_max_favorable_sr_gap_points=app.sr_max_favorable_sr_gap_points,
         auto_execute_trades=app.default_auto_execute_trades,
         paper_trading=app.upstox_sandbox,
         default_lots=app.default_lots,
@@ -94,6 +96,12 @@ def settings_response_from_row(
         current["target_points"] = float(row.target_points)
     if row.stop_loss_points is not None:
         current["stop_loss_points"] = float(row.stop_loss_points)
+    if row.sr_min_setup_sr_gap_points is not None:
+        current["sr_min_setup_sr_gap_points"] = float(row.sr_min_setup_sr_gap_points)
+    if row.sr_max_favorable_sr_gap_points is not None:
+        current["sr_max_favorable_sr_gap_points"] = float(
+            row.sr_max_favorable_sr_gap_points
+        )
     if row.paper_trading is not None:
         current["paper_trading"] = bool(row.paper_trading)
     if row.auto_execute_trades is not None:
@@ -113,6 +121,8 @@ def persisted_settings_fields(response: SettingsResponse) -> dict:
         "market_close_time": response.market_close_time,
         "target_points": response.target_points,
         "stop_loss_points": response.stop_loss_points,
+        "sr_min_setup_sr_gap_points": response.sr_min_setup_sr_gap_points,
+        "sr_max_favorable_sr_gap_points": response.sr_max_favorable_sr_gap_points,
         "paper_trading": response.paper_trading,
         "auto_execute_trades": response.auto_execute_trades,
         "filters_enabled": response.filters_enabled,

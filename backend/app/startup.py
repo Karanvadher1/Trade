@@ -170,6 +170,17 @@ async def start_market_services(state: AppState, restart: bool = False) -> None:
         "websocket" if use_ws else "rest-fallback",
     )
 
+    # Dashboard option chain often loads before contracts are ready — warm when spot appears.
+    async def _deferred_chain_warm() -> None:
+        for _ in range(20):
+            if monitor._latest_nifty > 0:
+                await monitor.warm_option_chain()
+                return
+            await asyncio.sleep(1.0)
+        logger.warning("Deferred option-chain warm skipped — NIFTY spot never arrived")
+
+    monitor._chain_warm_task = asyncio.create_task(_deferred_chain_warm())
+
     if restart:
         logger.info("Market services restarted after authentication")
 

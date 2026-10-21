@@ -41,6 +41,9 @@ async def test_execute_order_market_buy_uses_lots(active_signal):
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
     signal_repo.has_buy_for_setup_pair.return_value = False
+    signal_repo.has_buy_for_nifty_setup.return_value = False
+    signal_repo.has_buy_for_equivalent_nifty_setup.return_value = False
+    signal_repo.has_buy_for_instrument_today.return_value = False
 
     order_service = AsyncMock()
     order_service.place_market_order.return_value = {
@@ -60,9 +63,12 @@ async def test_execute_order_market_buy_uses_lots(active_signal):
     session.commit = AsyncMock()
     session.refresh = AsyncMock()
 
+    setup_repo = AsyncMock()
+    setup_repo.get_by_id.return_value = None
+
     service = OrderExecutionService(
         signal_repo=signal_repo,
-        setup_repo=AsyncMock(),
+        setup_repo=setup_repo,
         order_service=order_service,
         risk_manager=risk_manager,
         audit_repo=AsyncMock(),
@@ -76,10 +82,21 @@ async def test_execute_order_market_buy_uses_lots(active_signal):
     ), patch(
         "app.services.order_execution.broadcast_order_executed",
         new_callable=AsyncMock,
+    ), patch(
+        "app.services.order_bridge.create_app_order",
+        new_callable=AsyncMock,
+        return_value=MagicMock(tag="TATEST"),
+    ), patch(
+        "app.services.order_bridge.upsert_broker_order",
+        new_callable=AsyncMock,
     ), patch.object(
         service,
         "_resolve_instrument_ltp",
         new=AsyncMock(return_value=120.0),
+    ), patch.object(
+        service,
+        "_retire_traded_setups",
+        new_callable=AsyncMock,
     ):
         result = await service.execute_order(
             active_signal.id,

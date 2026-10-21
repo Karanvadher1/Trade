@@ -21,7 +21,7 @@ import {
   priceTypeLabel,
   statusLabel,
 } from "@/lib/tradeUtils";
-import { refetchTradingData } from "@/lib/refetchTradingData";
+import { refetchTradingData } from "@/live";
 import { cn, formatCurrency, formatIstTime, parseUtcIso } from "@/lib/utils";
 import type { TradeExecution } from "@/types";
 
@@ -317,7 +317,14 @@ export function OrdersTabsPanel({
   );
 
   const todayExecutions = useMemo(
-    () => executions.filter((e) => istDateKey(e.executed_at) === todayIstKey()),
+    () =>
+      executions.filter((e) => {
+        try {
+          return istDateKey(e.executed_at) === todayIstKey();
+        } catch {
+          return true;
+        }
+      }),
     [executions]
   );
 

@@ -45,7 +45,11 @@ from app.infrastructure.database.repositories.trade_repository import (
 from app.infrastructure.database.session import get_db_session
 from app.services.lot_size import LotSizeService
 from app.services.order_broadcast import broadcast_order_update
-from app.infrastructure.database.models import TradeExecutionModel, TradeSignalModel
+from app.infrastructure.database.models import (
+    TradeExecutionModel,
+    TradeSetupModel,
+    TradeSignalModel,
+)
 from app.infrastructure.upstox.market_data import normalize_instrument_key
 from app.services.order_execution import (
     OrderExecutionService,
@@ -100,7 +104,11 @@ def _order_http_exception(exc: Exception) -> HTTPException:
                 ),
             )
         return HTTPException(status_code=422, detail=f"Upstox error: {detail}")
-    return HTTPException(status_code=500, detail=f"Order failed: {exc}")
+    # Prefer the underlying message — generic "Order failed: …" hides broker text.
+    msg = str(exc).strip() or exc.__class__.__name__
+    if len(msg) > 280:
+        msg = msg[:277] + "…"
+    return HTTPException(status_code=500, detail=msg)
 
 
 def _make_order_service(session: AsyncSession) -> OrderExecutionService:
@@ -148,8 +156,12 @@ async def _list_execution_items(
     from app.services.trading_day import ist_day_bounds_utc
 
     query = (
-        select(TradeExecutionModel, TradeSignalModel)
-        .join(TradeSignalModel, TradeExecutionModel.signal_id == TradeSignalModel.id)
+        select(TradeExecutionModel, TradeSignalModel, TradeSetupModel.confirmed_at)
+        .outerjoin(TradeSignalModel, TradeExecutionModel.signal_id == TradeSignalModel.id)
+        .outerjoin(
+            TradeSetupModel,
+            TradeSignalModel.nifty_setup_id == TradeSetupModel.id,
+        )
         .order_by(TradeExecutionModel.executed_at.desc())
     )
     if today_only:
@@ -162,8 +174,15 @@ async def _list_execution_items(
     result = await session.execute(query)
     rows = result.all()
     items: list[ExecutionListItem] = []
-    for execution, signal in rows:
-        items.extend(execution_to_list_items(execution, signal))
+    for execution, signal, nifty_confirmed_at in rows:
+        try:
+            items.extend(
+                execution_to_list_items(
+                    execution, signal, nifty_confirmed_at=nifty_confirmed_at
+                )
+            )
+        except Exception:
+            logger.exception("Skipping unreadable execution %s", getattr(execution, "id", "?"))
     if not attach_ltps or not items:
         return items
     services = create_services()
@@ -267,10 +286,17 @@ async def place_exit_orders(
         await _finalize_order_changes(session)
         return ExitOrdersResponse(**result)
     except (ConfirmationRequiredError, OrderExecutionError, UpstoxAPIError) as e:
-        await session.rollback()
+        # Failure handlers may have already committed a failed/partial row.
+        try:
+            await session.rollback()
+        except Exception:
+            logger.debug("place_exit_orders rollback skipped", exc_info=True)
         raise _order_http_exception(e) from e
     except Exception as e:
-        await session.rollback()
+        try:
+            await session.rollback()
+        except Exception:
+            logger.debug("place_exit_orders rollback skipped", exc_info=True)
         logger.exception("place_exit_orders failed")
         raise _order_http_exception(e) from e
 
@@ -295,10 +321,16 @@ async def place_sell_order(
         await _finalize_order_changes(session)
         return SellOrderResponse(**result)
     except (ConfirmationRequiredError, OrderExecutionError, UpstoxAPIError) as e:
-        await session.rollback()
+        try:
+            await session.rollback()
+        except Exception:
+            logger.debug("place_sell_order rollback skipped", exc_info=True)
         raise _order_http_exception(e) from e
     except Exception as e:
-        await session.rollback()
+        try:
+            await session.rollback()
+        except Exception:
+            logger.debug("place_sell_order rollback skipped", exc_info=True)
         logger.exception("place_sell_order failed")
         raise _order_http_exception(e) from e
 

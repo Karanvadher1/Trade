@@ -4,6 +4,7 @@ from __future__ import annotations
 
 SEGMENT_NSE_FO = "NSE_FO"
 SEGMENT_NSE_INDEX = "NSE_INDEX"
+SEGMENT_NSE_EQ = "NSE_EQ"
 
 # Synthetic UI keys look like NSE_FO|NIFTY26JUN23300CE (prefix + expiry + strike + CE/PE).
 _SYNTHETIC_OPTION_PREFIXES = (

@@ -42,7 +42,7 @@ export function isConfirmedSetup(setup: ChartSetupOverlay): boolean {
   return setup.status.toLowerCase() === "confirmed";
 }
 
-export function setupRecency(setup: ChartSetupOverlay): number {
+function setupRecency(setup: ChartSetupOverlay): number {
   const iso = setup.confirmed_at ?? setup.detected_at;
   return iso ? parseUtcIso(iso).getTime() : 0;
 }
@@ -106,19 +106,7 @@ export function findSignalForSetup(
   );
 }
 
-export function hasPlacedBuy(
-  executions: TradeExecution[],
-  direction: string
-): boolean {
-  return executions.some(
-    (e) =>
-      e.direction === direction &&
-      e.order_type === "buy" &&
-      e.status !== "cancelled"
-  );
-}
-
-/** True when an existing buy still blocks placing on this setup/signal row. */
+/** True when this setup already has a buy (open/pending, or this exact trade id). */
 export function hasBlockingBuyForSetup(
   executions: TradeExecution[],
   row: {
@@ -127,32 +115,62 @@ export function hasBlockingBuyForSetup(
   }
 ): boolean {
   const direction = row.setup.direction;
-  const anchorIso =
-    breakoutTimeIso(row) ?? row.setup.confirmed_at ?? row.setup.detected_at;
-  const anchor = anchorIso ? parseUtcIso(anchorIso).getTime() : 0;
+  const signalId = row.signal?.id;
+  const setupId = row.setup.id;
 
   for (const e of executions) {
-    if (e.direction !== direction) continue;
     if (e.order_type !== "buy") continue;
-    if (e.status === "cancelled") continue;
+    if (e.status === "cancelled" || e.status === "failed") continue;
     if (e.parent_execution_id) continue;
 
+    // Same signal / trade instance → already taken (including after Target/SL).
+    if (signalId && e.signal_id === signalId) return true;
+
+    // Same NIFTY setup id already bought (stable across refresh).
     if (
-      e.status === "completed" &&
-      e.order_type === "buy" &&
-      !e.can_place_sell
+      setupId &&
+      e.nifty_setup_id &&
+      e.nifty_setup_id === setupId
     ) {
-      continue;
+      return true;
     }
 
-    if (e.status === "open") return true;
-    if (e.can_place_sell || needsSellPlacement(e)) return true;
+    const isActive =
+      isOpenLongPosition(e) ||
+      isPendingTrade(e) ||
+      needsSellPlacement(e);
 
-    const buyTime = parseUtcIso(e.executed_at).getTime();
-    if (anchor > 0 && buyTime >= anchor && e.status !== "cancelled") return true;
+    // Block new cards while any live position/pending buy is open on this side.
+    if (e.direction === direction && isActive) return true;
+
+    // Completed Target/SL for the same breakout minute (direction + confirm time).
+    if (
+      e.direction === direction &&
+      e.nifty_confirmed_at &&
+      sameBreakoutMinute(
+        e.nifty_confirmed_at,
+        breakoutTimeIso(row) ?? row.setup.confirmed_at ?? row.setup.detected_at
+      )
+    ) {
+      return true;
+    }
   }
 
   return false;
+}
+
+function sameBreakoutMinute(
+  a?: string | null,
+  b?: string | null
+): boolean {
+  if (!a || !b) return false;
+  const na = a.replace(" ", "T").slice(0, 16);
+  const nb = b.replace(" ", "T").slice(0, 16);
+  if (na === nb) return true;
+  const ma = Date.parse(a);
+  const mb = Date.parse(b);
+  if (!Number.isFinite(ma) || !Number.isFinite(mb)) return false;
+  return Math.abs(ma - mb) <= 2 * 60_000;
 }
 
 export function apiExecutionId(e: TradeExecution): string {
@@ -193,10 +211,6 @@ export function isOpenLongPosition(e: TradeExecution): boolean {
 export function needsSellPlacement(e: TradeExecution): boolean {
   if (e.parent_execution_id || e.order_type !== "buy") return false;
   return e.can_place_sell === true && sellableQuantity(e) > 0;
-}
-
-export function sellTargetExecutionId(e: TradeExecution): string {
-  return e.parent_execution_id ?? e.id;
 }
 
 export function defaultSellTarget(entry: number, targetPoints: number): number {
@@ -312,25 +326,6 @@ export function partitionClosedRoundTrips(trips: ClosedRoundTrip[]): {
   return { system, manual };
 }
 
-export function buildClosedRoundTrips(executions: TradeExecution[]): ClosedRoundTrip[] {
-  return executions
-    .filter((e) => isClosedRoundTrip(e, executions))
-    .map((buy) => {
-      const sell = findCompletedSellLeg(buy, executions);
-      return {
-        buy,
-        sell,
-        realizedPnl: buy.pnl ?? sell?.pnl ?? null,
-      };
-    })
-    .filter(isClosedRoundTripToday)
-    .sort(
-      (a, b) =>
-        parseUtcIso(closedRoundTripCloseIso(b)).getTime() -
-        parseUtcIso(closedRoundTripCloseIso(a)).getTime()
-    );
-}
-
 /** Buy/sell prices for display on a closed round-trip row. */
 export function closedRoundTripPrices(trip: ClosedRoundTrip): {
   buyPrice: number | null;
@@ -354,4 +349,43 @@ export function closedRoundTripPrices(trip: ClosedRoundTrip): {
     buyPrice: buy.entry_price ?? buy.price,
     sellPrice: null,
   };
+}
+
+/**
+ * Realized PnL from actual fill prices (source of truth).
+ * Stored execution.pnl can be wrong when it was computed from planned target.
+ */
+export function closedRoundTripRealizedPnl(trip: {
+  buy: TradeExecution;
+  sell: TradeExecution | null;
+}): number | null {
+  const { buyPrice, sellPrice } = closedRoundTripPrices({
+    ...trip,
+    realizedPnl: null,
+  });
+  const qty = trip.buy.quantity;
+  if (buyPrice != null && sellPrice != null && qty) {
+    return (sellPrice - buyPrice) * qty;
+  }
+  return trip.buy.pnl ?? trip.sell?.pnl ?? null;
+}
+
+export function buildClosedRoundTrips(executions: TradeExecution[]): ClosedRoundTrip[] {
+  return executions
+    .filter((e) => isClosedRoundTrip(e, executions))
+    .map((buy) => {
+      const sell = findCompletedSellLeg(buy, executions);
+      const trip = { buy, sell, realizedPnl: null as number | null };
+      return {
+        buy,
+        sell,
+        realizedPnl: closedRoundTripRealizedPnl(trip),
+      };
+    })
+    .filter(isClosedRoundTripToday)
+    .sort(
+      (a, b) =>
+        parseUtcIso(closedRoundTripCloseIso(b)).getTime() -
+        parseUtcIso(closedRoundTripCloseIso(a)).getTime()
+    );
 }

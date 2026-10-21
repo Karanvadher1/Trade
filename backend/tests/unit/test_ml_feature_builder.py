@@ -18,6 +18,12 @@ class _FakeSRRepo:
     async def save_levels(self, levels):
         return None
 
+    async def get_levels(self, symbol: str):
+        return []
+
+    async def get_levels_as_of(self, symbol: str, as_of, *, scope: str | None = None):
+        return []
+
 
 def _candle(close: float, volume: int = 1000) -> Candle:
     c = Decimal(str(close))
@@ -121,7 +127,7 @@ def test_build_signal_features_has_core_columns():
     assert features["option_premium_signal"] == 125.0
     assert features["strike_price"] == 24950.0
     assert features["target_points"] == 15.0
-    assert "local_support" in features
+    assert features["local_support"] is None
     assert "global_resistance" in features
     assert "nearest_support" in features
     assert features["signal_strength"] == 62.0

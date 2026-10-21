@@ -16,6 +16,8 @@ class SettingsResponse(BaseModel):
     market_close_time: str = "15:30"
     target_points: float | None = None
     stop_loss_points: float | None = None
+    sr_min_setup_sr_gap_points: float | None = None
+    sr_max_favorable_sr_gap_points: float | None = None
     auto_execute_trades: bool | None = None
     paper_trading: bool | None = None
     default_lots: int = 1
@@ -36,6 +38,8 @@ class SettingsUpdate(BaseModel):
     market_close_time: str | None = None
     target_points: float | None = None
     stop_loss_points: float | None = None
+    sr_min_setup_sr_gap_points: float | None = None
+    sr_max_favorable_sr_gap_points: float | None = None
     auto_execute_trades: bool | None = None
     paper_trading: bool | None = None
     default_lots: int | None = None
@@ -68,6 +72,30 @@ class MarketOverviewResponse(BaseModel):
     nifty: MarketQuoteResponse
     ce_option: OptionInfoResponse
     pe_option: OptionInfoResponse
+
+
+class OptionChainLegResponse(BaseModel):
+    instrument_key: str
+    option_symbol: str
+    option_type: str
+    strike_price: float
+    premium: float
+    lot_size: int = 65
+    moneyness: Literal["itm", "otm"]
+
+
+class OptionChainRowResponse(BaseModel):
+    strike: float
+    ce: OptionChainLegResponse | None = None
+    pe: OptionChainLegResponse | None = None
+
+
+class OptionChainGridResponse(BaseModel):
+    nifty_ltp: float
+    depth: int
+    expiry: str | None = None
+    below_spot: list[OptionChainRowResponse]
+    above_spot: list[OptionChainRowResponse]
 
 
 class SetupResponse(BaseModel):
@@ -103,6 +131,13 @@ class SignalResponse(BaseModel):
     user_action: str | None = None
 
 
+class BuyChecklistItem(BaseModel):
+    id: str
+    label: str
+    done: bool
+    detail: str | None = None
+
+
 class ChartSetupOverlay(BaseModel):
     id: UUID
     direction: str
@@ -118,6 +153,7 @@ class ChartSetupOverlay(BaseModel):
     detected_at: datetime
     confirmed_at: datetime | None = None
     breakout_at: datetime | None = None
+    buy_checklist: list[BuyChecklistItem] = Field(default_factory=list)
 
 
 class ChartSignalOverlay(BaseModel):
@@ -138,6 +174,7 @@ class ChartSignalOverlay(BaseModel):
     status: str
     triggered_at: datetime
     user_action: str | None = None
+    buy_checklist: list[BuyChecklistItem] = Field(default_factory=list)
 
 
 class ChartOverlayResponse(BaseModel):
@@ -341,7 +378,7 @@ class CancelOrderResponse(BaseModel):
 
 class ExecutionListItem(BaseModel):
     id: str
-    signal_id: str
+    signal_id: str | None = None
     order_id: str | None
     buy_order_id: str | None = None
     parent_execution_id: str | None = None
@@ -358,6 +395,22 @@ class ExecutionListItem(BaseModel):
     lot_size: int | None = None
     price: float | None = None
     entry_price: float | None = None
+    intent_price: float | None = Field(
+        default=None,
+        description="Table 1 — price we sent to the broker (limit/market ref)",
+    )
+    broker_avg_price: float | None = Field(
+        default=None,
+        description="Table 2 — Upstox average fill price (source of truth for positions)",
+    )
+    price_source: str | None = Field(
+        default=None,
+        description="broker | intent | legacy — which table drove display prices",
+    )
+    app_order_tag: str | None = Field(
+        default=None,
+        description="Bridge tag linking app_orders → broker_orders",
+    )
     target_price: float | None = None
     trigger_price: float | None = Field(
         default=None,
@@ -381,6 +434,14 @@ class ExecutionListItem(BaseModel):
     status_detail: str | None = Field(
         default=None,
         description="Human-readable broker / phase message",
+    )
+    nifty_setup_id: str | None = Field(
+        default=None,
+        description="Linked NIFTY setup id (same breakout must not rebuy after Target/SL)",
+    )
+    nifty_confirmed_at: datetime | None = Field(
+        default=None,
+        description="NIFTY setup confirmation time for breakout-event identity",
     )
 
 
@@ -446,6 +507,30 @@ class SupportResistanceResponse(BaseModel):
     price: float
     touch_count: int
     volume_score: float
+    scope: str = "global"
+    strength: float = 0.0
+    label: str | None = None
+    source_data_timeframe: str | None = None
+    calculation_version: str | None = None
+    active_from: datetime | None = None
+    active_until: datetime | None = None
+
+
+class Sr15mLevelRow(BaseModel):
+    price: float
+    strength: float
+    touches: int
+    distance_points: float
+    status: str = "active"
+    zone_low: float | None = None
+    zone_high: float | None = None
+
+
+class Sr15mMarketLevelsResponse(BaseModel):
+    timeframe: str = "15m"
+    current_price: float
+    supports: list[Sr15mLevelRow] = Field(default_factory=list)
+    resistances: list[Sr15mLevelRow] = Field(default_factory=list)
 
 
 class DashboardTodayStats(BaseModel):

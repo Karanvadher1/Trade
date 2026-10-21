@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogTitle } from "@/components/ui/dialog";
 import { useActionQueue } from "@/hooks/useActionQueue";
 import { api } from "@/api/client";
-import { refetchTradingData } from "@/lib/refetchTradingData";
+import { refetchTradingData } from "@/live";
 import type { PlaceOrderConfig } from "@/components/dashboard/placeOrderTypes";
 import type { ExitOrdersConfig } from "@/components/dashboard/exitOrderTypes";
 

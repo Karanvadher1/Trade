@@ -46,9 +46,20 @@ class UpstoxWebSocketFeed:
         self._message_count = 0
         self._last_message_at: datetime | None = None
         self._zero_tick_messages = 0
+        # Latest-wins mailbox — never spawn unbounded create_task per tick
+        # (that saturated the event loop after ~10–15 minutes).
+        self._tick_mailbox: dict[str, tuple[ParsedFeedTick, datetime]] = {}
+        self._tick_event = asyncio.Event()
+        self._drain_task: asyncio.Task | None = None
+        self._dropped_ticks = 0
 
     def set_instruments(self, keys: list[str]) -> None:
-        self._instrument_keys = filter_api_instrument_keys(keys)
+        next_keys = filter_api_instrument_keys(keys)
+        # Compare as sets so key-order churn does not force Upstox resubscribes
+        # (resubscribe pauses the feed and freezes live prices).
+        if set(next_keys) == set(self._instrument_keys):
+            return
+        self._instrument_keys = next_keys
 
     async def start(self) -> None:
         if not self._client._access_token:
@@ -69,6 +80,11 @@ class UpstoxWebSocketFeed:
 
     async def stop(self) -> None:
         self._running = False
+        self._tick_event.set()
+        if self._drain_task and not self._drain_task.done():
+            self._drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._drain_task
         if self._ws:
             await self._ws.close()
 
@@ -92,25 +108,32 @@ class UpstoxWebSocketFeed:
             self._ws = ws
             self._subscribed_keys = []
             self._last_message_at = datetime.utcnow()
+            self._tick_mailbox.clear()
             await self._subscribe(ws)
 
             if self._on_connect:
                 asyncio.create_task(self._on_connect())
 
             idle_task = asyncio.create_task(self._idle_watchdog(ws))
+            self._drain_task = asyncio.create_task(self._drain_ticks())
 
             try:
                 async for message in ws:
                     if not self._running:
                         break
                     self._last_message_at = datetime.utcnow()
-                    if self._instrument_keys != self._subscribed_keys:
+                    if set(self._instrument_keys) != set(self._subscribed_keys):
                         await self._subscribe(ws)
                     await self._handle_message(message)
             finally:
                 idle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await idle_task
+                if self._drain_task and not self._drain_task.done():
+                    self._drain_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._drain_task
+                self._drain_task = None
 
     async def _idle_watchdog(self, ws) -> None:
         """Reconnect when Upstox stops sending ticks (bad subscription / stale socket)."""
@@ -149,6 +172,54 @@ class UpstoxWebSocketFeed:
             self._settings.upstox_ws_mode,
         )
 
+    def _enqueue_tick(self, tick: ParsedFeedTick, ts: datetime) -> None:
+        key = normalize_instrument_key(tick.instrument_key)
+        if key in self._tick_mailbox:
+            self._dropped_ticks += 1
+            if self._dropped_ticks in (100, 1000) or self._dropped_ticks % 5000 == 0:
+                logger.warning(
+                    "Tick coalescer dropped %d intermediate ticks (mailbox backpressure)",
+                    self._dropped_ticks,
+                )
+        self._tick_mailbox[key] = (tick, ts)
+        self._tick_event.set()
+
+    def _is_nifty_key(self, key: str) -> bool:
+        upper = key.upper()
+        return "NIFTY" in upper and ("INDEX" in upper or upper.startswith("NSE_INDEX"))
+
+    async def _drain_ticks(self) -> None:
+        """Single worker: process latest tick per instrument (NIFTY first)."""
+        while self._running:
+            try:
+                await self._tick_event.wait()
+            except asyncio.CancelledError:
+                raise
+            self._tick_event.clear()
+            batch = self._tick_mailbox
+            self._tick_mailbox = {}
+            if not batch:
+                continue
+
+            items = sorted(
+                batch.items(),
+                key=lambda kv: (0 if self._is_nifty_key(kv[0]) else 1, kv[0]),
+            )
+            for _key, (tick, ts) in items:
+                if not self._running:
+                    return
+                try:
+                    await self._dispatch_tick(tick, ts)
+                except Exception as e:
+                    logger.error(
+                        "Tick handler failed for %s: %s",
+                        tick.instrument_key,
+                        e,
+                        exc_info=True,
+                    )
+            if self._tick_mailbox:
+                self._tick_event.set()
+
     async def _handle_message(self, message) -> None:
         self._message_count += 1
         if self._message_count <= 3:
@@ -168,7 +239,7 @@ class UpstoxWebSocketFeed:
                     )
             ts = datetime.utcnow()
             for tick in ticks:
-                asyncio.create_task(self._dispatch_tick(tick, ts))
+                self._enqueue_tick(tick, ts)
             return
 
         try:
@@ -188,14 +259,15 @@ class UpstoxWebSocketFeed:
                     normalize_instrument_key(instrument_key), feed_data
                 )
                 if tick:
-                    asyncio.create_task(self._dispatch_tick(tick, ts))
+                    self._enqueue_tick(tick, ts)
 
     async def _dispatch_tick(self, tick: ParsedFeedTick, ts: datetime) -> None:
         self._tick_count += 1
-        if self._tick_count == 1:
+        if self._tick_count <= 5 or self._tick_count % 500 == 0:
             ohlc = tick.minute_ohlc
             logger.info(
-                "First WebSocket tick: %s @ %s (I1 O=%s H=%s L=%s C=%s)",
+                "WS tick #%d %s ltp=%s ohlc=%s/%s/%s/%s",
+                self._tick_count,
                 tick.instrument_key,
                 tick.ltp,
                 ohlc.open if ohlc else "—",
@@ -209,13 +281,15 @@ class UpstoxWebSocketFeed:
             logger.error("Tick handler failed for %s: %s", tick.instrument_key, e, exc_info=True)
             # Shared strategy DB session can enter PendingRollback after a failed
             # SQL statement — clear it so later ticks / auto-trade can continue.
+            # Skip while strategy lock is held (signal/auto-buy may be mid-flight).
             try:
                 from app.app_state import get_app_state
 
                 state = get_app_state()
                 monitor = state.market_monitor if state else None
                 session = getattr(monitor, "_db_session", None) if monitor else None
-                if session is not None:
+                lock = getattr(monitor, "_strategy_db_lock", None) if monitor else None
+                if session is not None and (lock is None or not lock.locked()):
                     await session.rollback()
             except Exception:
                 logger.debug("Tick-handler session rollback skipped", exc_info=True)

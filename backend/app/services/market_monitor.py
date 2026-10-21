@@ -129,6 +129,11 @@ class MarketMonitorService:
         self._option_aggregators: dict[str, CandleAggregator] = {}
         self._running = False
         self._latest_nifty: Decimal = Decimal("0")
+        # Session day OHLC for dashboard High/Low (not LTP stubs).
+        self._nifty_day_open: Decimal | None = None
+        self._nifty_day_high: Decimal | None = None
+        self._nifty_day_low: Decimal | None = None
+        self._nifty_day_close: Decimal | None = None
         self._callbacks: list = []
         self._ws_feed = None
         self._poll_task: asyncio.Task | None = None
@@ -136,6 +141,7 @@ class MarketMonitorService:
         self._ws_tick_count = 0
         self._active_chart_timeframe: str | None = "1m"
         self._last_emitted_hist_time: dict[str, int] = {}
+        self._last_live_chart_time: dict[str, int] = {}
         self._auth_paused = False
         # In-memory chart cache — emit chart_tick on every WS tick without full DB reload.
         self._forming_1m: Candle | None = None
@@ -143,6 +149,9 @@ class MarketMonitorService:
         self._prev_candles_tf: list[Candle] = []
         self._hist_last_time: int = 0
         self._chart_cache_tf: str | None = None
+        self._chart_broadcast_lock = asyncio.Lock()
+        self._chart_persist_task: asyncio.Task | None = None
+        self._pending_chart_persist: tuple[Decimal, int, MarketOhlcSnapshot | None] | None = None
         self._historical_reconcile_task: asyncio.Task | None = None
         self._last_order_sync_at: datetime | None = None
         self._rate_limit_until: datetime | None = None
@@ -150,6 +159,21 @@ class MarketMonitorService:
         self._cached_ce_pe: tuple[SelectedOption, SelectedOption] | None = None
         self._last_option_quote_at: datetime | None = None
         self._order_instrument_keys: list[str] = []
+        self._chain_instrument_keys: list[str] = []
+        self._chain_leg_meta: dict[str, dict] = {}
+        self._chain_spot_anchor: Decimal | None = None
+        self._chain_depth: int = 4
+        self._chain_refresh_task: asyncio.Task | None = None
+        self._chain_grid_cache: dict | None = None
+        self._chain_warm_task: asyncio.Task | None = None
+        self._market_options_maintain_task: asyncio.Task | None = None
+        self._last_market_options_maintain_at: datetime | None = None
+        # Serialize strategy DB work on the shared session (ticks are concurrent).
+        self._strategy_db_lock = asyncio.Lock()
+        self._last_auto_buy_retry_at: datetime | None = None
+        self._last_dual_scan_at: datetime | None = None
+        self._auto_buy_task: asyncio.Task | None = None
+        self._candle_close_task: asyncio.Task | None = None
         from app.infrastructure.database.session import async_session_factory
 
         self._session_factory = async_session_factory
@@ -166,12 +190,24 @@ class MarketMonitorService:
             instrument_key, self._settings.nifty_instrument_key
         )
 
+    def _option_aggregator(self, instrument_key: str) -> CandleAggregator:
+        """Per-instrument option candle bucket (same TF as NIFTY algo aggregator)."""
+        key = normalize_instrument_key(instrument_key)
+        agg = self._option_aggregators.get(key)
+        if agg is None or agg._timeframe != self._timeframe:
+            agg = CandleAggregator(self._timeframe)
+            self._option_aggregators[key] = agg
+        return agg
+
     def _sync_algo_timeframe(self, ts: datetime) -> str:
         """Switch aggregator + strategy per trade schedule; sticky 1m while morning trade runs."""
-        sticky = self._strategy_engine.get_active_trade_timeframe()
+        sticky = self._strategy_engine.get_active_trade_timeframe(ts)
         algo_tf = get_algo_timeframe(ts, active_trade_timeframe=sticky)
         if algo_tf != self._timeframe:
             logger.info("Algo timeframe: %s → %s", self._timeframe, algo_tf)
+            if self._timeframe == "1m" and algo_tf == "3m":
+                self._strategy_engine.reset_morning_pipelines()
+            self._strategy_engine.reset_timeframe_buffers()
             self._timeframe = algo_tf
             self._strategy_engine._timeframe = algo_tf
             self._aggregator = CandleAggregator(algo_tf)
@@ -244,6 +280,69 @@ class MarketMonitorService:
                 return True
         return False
 
+    async def _process_option_price_tick(
+        self,
+        direction: str,
+        option: SelectedOption,
+        price: Decimal,
+        volume: int,
+        ts: datetime,
+        *,
+        source: str,
+    ) -> None:
+        """Aggregate an ITM option tick and run dual-confirmation checks."""
+        self._sync_algo_timeframe(ts)
+        ce = self._strategy_engine._current_ce
+        pe = self._strategy_engine._current_pe
+
+        if direction == "CE":
+            if pe:
+                self._strategy_engine.update_option_premiums(price, pe.premium)
+            elif ce:
+                self._strategy_engine._current_ce = replace(ce, premium=price)
+        else:
+            if ce:
+                self._strategy_engine.update_option_premiums(ce.premium, price)
+            elif pe:
+                self._strategy_engine._current_pe = replace(pe, premium=price)
+
+        await self._emit_option_tick(direction, option, price, ts, source=source)
+        await self._emit_market_options(
+            float(self._latest_nifty), ts, source=source
+        )
+
+        completed = self._option_aggregator(option.instrument_key).update(
+            option.option_symbol, price, volume, ts
+        )
+        if not completed:
+            return
+
+        async with self._strategy_db_lock:
+            signals, events = await self._strategy_engine.on_option_candle_close(
+                completed, direction
+            )
+            for event in events:
+                event.setup._event_type = event.event_type  # type: ignore[attr-defined]
+                await self._emit("trade_setup", event.setup)
+            for signal in signals:
+                await self._emit("trade_signal", signal)
+            if not signals:
+                from app.services.auto_trade import scan_and_auto_execute_dual_confirms
+
+                now = datetime.utcnow()
+                # Fallback dual scan at most once per 5s on option candle close.
+                if (
+                    self._last_dual_scan_at is None
+                    or (now - self._last_dual_scan_at).total_seconds() >= 5
+                ):
+                    self._last_dual_scan_at = now
+                    asyncio.create_task(
+                        scan_and_auto_execute_dual_confirms(
+                            self._latest_nifty or Decimal("0")
+                        )
+                    )
+            await self._commit_db()
+
     async def on_ws_tick(self, tick: ParsedFeedTick, ts: datetime) -> None:
         instrument_key = normalize_instrument_key(tick.instrument_key)
         price = tick.ltp
@@ -255,6 +354,7 @@ class MarketMonitorService:
             self._last_ws_tick_at = ts
             self._ws_tick_count += 1
             self._latest_nifty = price
+            self._update_nifty_session_ohlc(price, day_ohlc=tick.day_ohlc)
             self._sync_algo_timeframe(ts)
             try:
                 from app.ml_data.spike_collector import observe_price_tick
@@ -271,12 +371,20 @@ class MarketMonitorService:
             except Exception:
                 logger.debug("ml_data nifty spike observe skipped", exc_info=True)
             completed = self._aggregator.update("NIFTY", price, volume, ts)
-            if completed:
-                await self._on_candle_close(completed)
+            if completed and (
+                not self._candle_close_task or self._candle_close_task.done()
+            ):
+                self._candle_close_task = asyncio.create_task(
+                    self._on_candle_close(completed)
+                )
+            # Await fast paths directly — create_task-per-tick flooded the loop
+            # after ~15 minutes and froze prices/chart.
+            await self._broadcast_chart_live(price, volume, minute_ohlc=minute_ohlc)
             await self._emit_market_options(float(price), ts, source="websocket")
-            asyncio.create_task(
-                self._broadcast_chart_live(price, volume, minute_ohlc=minute_ohlc)
-            )
+            if not self._auto_buy_task or self._auto_buy_task.done():
+                self._auto_buy_task = asyncio.create_task(
+                    self._maybe_retry_auto_buys(price)
+                )
             return
 
         if not self._is_tracked_instrument(instrument_key):
@@ -285,7 +393,6 @@ class MarketMonitorService:
         ce = self._strategy_engine._current_ce
         pe = self._strategy_engine._current_pe
         if ce and self._instrument_key_matches(instrument_key, ce.instrument_key):
-            self._sync_algo_timeframe(ts)
             try:
                 from app.ml_data.spike_collector import observe_price_tick
 
@@ -301,29 +408,10 @@ class MarketMonitorService:
                 )
             except Exception:
                 logger.debug("ml_data CE spike observe skipped", exc_info=True)
-            if pe:
-                self._strategy_engine.update_option_premiums(price, pe.premium)
-            elif self._strategy_engine._current_ce:
-                self._strategy_engine._current_ce = replace(
-                    self._strategy_engine._current_ce, premium=price
-                )
-            await self._emit_option_tick("CE", ce, price, ts)
-            await self._emit_market_options(float(self._latest_nifty), ts, source="websocket")
-            completed = self._option_aggregator(instrument_key).update(
-                ce.option_symbol, price, volume, ts
+            await self._process_option_price_tick(
+                "CE", ce, price, volume, ts, source="websocket"
             )
-            if completed:
-                signals, events = await self._strategy_engine.on_option_candle_close(
-                    completed, "CE"
-                )
-                for event in events:
-                    event.setup._event_type = event.event_type  # type: ignore[attr-defined]
-                    await self._emit("trade_setup", event.setup)
-                for signal in signals:
-                    await self._emit("trade_signal", signal)
-                await self._commit_db()
         elif pe and self._instrument_key_matches(instrument_key, pe.instrument_key):
-            self._sync_algo_timeframe(ts)
             try:
                 from app.ml_data.spike_collector import observe_price_tick
 
@@ -339,29 +427,27 @@ class MarketMonitorService:
                 )
             except Exception:
                 logger.debug("ml_data PE spike observe skipped", exc_info=True)
-            if ce:
-                self._strategy_engine.update_option_premiums(ce.premium, price)
-            elif self._strategy_engine._current_pe:
-                self._strategy_engine._current_pe = replace(
-                    self._strategy_engine._current_pe, premium=price
-                )
-            await self._emit_option_tick("PE", pe, price, ts)
-            await self._emit_market_options(float(self._latest_nifty), ts, source="websocket")
-            completed = self._option_aggregator(instrument_key).update(
-                pe.option_symbol, price, volume, ts
+            await self._process_option_price_tick(
+                "PE", pe, price, volume, ts, source="websocket"
             )
-            if completed:
-                signals, events = await self._strategy_engine.on_option_candle_close(
-                    completed, "PE"
-                )
-                for event in events:
-                    event.setup._event_type = event.event_type  # type: ignore[attr-defined]
-                    await self._emit("trade_setup", event.setup)
-                for signal in signals:
-                    await self._emit("trade_signal", signal)
-                await self._commit_db()
         elif self._latest_nifty > 0:
-            await self._emit_market_options(float(self._latest_nifty), ts, source="websocket")
+            norm = normalize_instrument_key(instrument_key)
+            meta = self._chain_leg_meta.get(norm)
+            if meta:
+                await self._emit(
+                    "option_tick",
+                    {
+                        "direction": meta["direction"],
+                        "instrument_key": instrument_key,
+                        "premium": float(price),
+                        "symbol": meta.get("symbol"),
+                        "strike": meta.get("strike"),
+                        "timestamp": ts.isoformat(),
+                        "source": "websocket",
+                    },
+                )
+            # LTP already stored above — do not re-broadcast full nifty_tick here.
+            # Doing that on every chain leg flooded the event loop after ~15 min.
 
     async def on_ws_connect(self) -> None:
         logger.info("WebSocket connected — syncing 1m candles to DB")
@@ -372,12 +458,22 @@ class MarketMonitorService:
             nifty_quote = resolve_quote(quotes, self._settings.nifty_instrument_key)
             if nifty_quote:
                 self._latest_nifty = nifty_quote.ltp
+                self._update_nifty_session_ohlc(
+                    nifty_quote.ltp,
+                    open_=nifty_quote.open,
+                    high=nifty_quote.high,
+                    low=nifty_quote.low,
+                    close=nifty_quote.close,
+                )
                 await self._refresh_itm_options(nifty_quote.ltp)
         except Exception as e:
             logger.debug("WS connect bootstrap quote failed: %s", e)
             if self._latest_nifty > 0:
                 self._bootstrap_itm_options_offline(self._latest_nifty)
         await self._refresh_order_instrument_keys()
+        if self._latest_nifty > 0:
+            # Warm full option-chain legs for dashboard LTPs (retry if Upstox is slow).
+            self._chain_warm_task = asyncio.create_task(self.warm_option_chain())
         if self._ws_feed:
             self._ws_feed.set_instruments(self._instrument_keys())
         async with self._session_factory() as session:
@@ -388,6 +484,7 @@ class MarketMonitorService:
     def set_active_chart_timeframe(self, timeframe: str) -> None:
         self._active_chart_timeframe = timeframe
         self._last_emitted_hist_time.pop(timeframe, None)
+        self._last_live_chart_time.pop(timeframe, None)
         if self._chart_cache_tf != timeframe:
             self._chart_cache_tf = None
 
@@ -500,7 +597,7 @@ class MarketMonitorService:
             if not chart.live:
                 return
             payload = service.live_point_to_payload(chart.live, chart.historical_last_time)
-            payload["is_new"] = True
+            payload = self._mark_live_tick_new(timeframe, payload)
             await self._emit("chart_tick", {"timeframe": timeframe, "candle": payload})
 
     async def _chart_close_tick_payload(self, timeframe: str) -> dict | None:
@@ -525,6 +622,19 @@ class MarketMonitorService:
                 payload["is_new"] = True
             return payload
 
+    def _mark_live_tick_new(self, timeframe: str, payload: dict) -> dict:
+        """Set is_new only when the live chart slot actually advanced."""
+        chart_time = payload.get("chart_time") or payload.get("time")
+        if not isinstance(chart_time, int):
+            return payload
+        prev = self._last_live_chart_time.get(timeframe)
+        if prev is not None and chart_time > prev:
+            payload["is_new"] = True
+        else:
+            payload.pop("is_new", None)
+        self._last_live_chart_time[timeframe] = chart_time
+        return payload
+
     async def _broadcast_chart_live(
         self,
         price: Decimal,
@@ -535,67 +645,218 @@ class MarketMonitorService:
         if not is_market_open_now():
             return
 
+        # 1) Memory + WS emit first — never waits on DB (DB writes were freezing LTP).
+        try:
+            await self._emit_fast_chart_tick(price, volume, minute_ohlc)
+        except Exception:
+            logger.exception("Fast chart tick emit failed")
+
+        # 2) Coalesce DB persists so tick storms do not saturate Postgres.
+        self._pending_chart_persist = (price, volume, minute_ohlc)
+        if self._chart_persist_task and not self._chart_persist_task.done():
+            return
+        # Warm cache immediately when missing so the next tick can emit.
+        delay = 0.0 if (self._forming_1m is None or self._chart_cache_tf is None) else 0.2
+        self._chart_persist_task = asyncio.create_task(
+            self._coalesced_chart_persist(delay=delay)
+        )
+
+    async def _emit_fast_chart_tick(
+        self,
+        price: Decimal,
+        volume: int,
+        minute_ohlc: MarketOhlcSnapshot | None,
+    ) -> None:
+        """Update in-memory forming OHLC and push chart_tick with no DB I/O."""
+        forming = self._forming_1m
+        if forming is None or self._chart_cache_tf is None:
+            return
+
+        tf = self._active_chart_timeframe or "1m"
+        dual = get_dual_chart_sessions()
+        from app.services.market_session import (
+            bucket_index_from_display,
+            current_forming_bucket,
+            format_ist_time,
+        )
+
+        _, incoming_display, _ = current_forming_bucket(dual.current, 1)
+        forming_display = format_ist_time(forming.timestamp, dual.current)
+        incoming_idx = bucket_index_from_display(incoming_display, dual.current, 1)
+        forming_idx = bucket_index_from_display(forming_display, dual.current, 1)
+        period_done = incoming_idx > forming_idx
+
+        if not period_done:
+            self._forming_1m = CandleService.merge_forming_tick(
+                forming, price, minute_ohlc
+            )
+
+        if self._forming_1m is None:
+            return
+
+        # live_tick_payload_from_forming does not touch the DB/repo.
+        service = object.__new__(CandleService)
+        tick = CandleService.live_tick_payload_from_forming(
+            service,
+            forming_1m=self._forming_1m,
+            timeframe=tf,
+            historical_last_time=self._hist_last_time,
+            curr_closed_1m_all=self._curr_closed_1m,
+            prev_candles_tf=self._prev_candles_tf,
+            dual=dual,
+        )
+        if not tick:
+            return
+        tick = self._mark_live_tick_new(tf, tick)
+        await self._emit("chart_tick", {"timeframe": tf, "candle": tick})
+
+    async def _coalesced_chart_persist(self, *, delay: float = 0.2) -> None:
+        """Batch rapid ticks into one DB write, then flush any leftover."""
+        if delay > 0:
+            await asyncio.sleep(delay)
+        while self._pending_chart_persist is not None:
+            price, volume, minute_ohlc = self._pending_chart_persist
+            self._pending_chart_persist = None
+            try:
+                async with self._chart_broadcast_lock:
+                    await self._persist_chart_live_locked(
+                        price, volume, minute_ohlc=minute_ohlc
+                    )
+            except Exception:
+                logger.exception("Chart live persist failed")
+                self._forming_1m = None
+                self._chart_cache_tf = None
+            if self._pending_chart_persist is not None:
+                await asyncio.sleep(0.05)
+
+    async def _persist_chart_live_locked(
+        self,
+        price: Decimal,
+        volume: int,
+        *,
+        minute_ohlc: MarketOhlcSnapshot | None = None,
+    ) -> None:
+        """Persist forming OHLC / period rolls. Chart ticks already emitted via fast path."""
         tf = self._active_chart_timeframe or "1m"
         dual = get_dual_chart_sessions()
 
         async with self._session_factory() as session:
-            repo = CandleRepository(session)
-            sync = self._candle_sync(repo)
-            service = CandleService(repo, self._market_data)
+            try:
+                repo = CandleRepository(session)
+                sync = self._candle_sync(repo)
+                service = CandleService(repo, self._market_data)
 
-            if self._chart_cache_tf != tf or self._forming_1m is None:
-                await self._refresh_chart_cache(session, tf)
+                if self._chart_cache_tf != tf or self._forming_1m is None:
+                    await self._refresh_chart_cache(session, tf)
 
-            forming = self._forming_1m
-            if forming and sync.is_period_complete(forming):
-                try:
-                    await sync.on_period_complete(price, volume, minute_ohlc=minute_ohlc)
-                except UpstoxAPIError as e:
-                    if is_rate_limited() or self._rate_limited() or e.status_code == 429:
-                        logger.debug("Chart period roll deferred (rate limit)")
-                    else:
-                        raise
-                await session.commit()
-                await self._refresh_chart_cache(session, tf)
-
-                chart = await service.get_chart_split(self._settings.nifty_symbol, tf)
-                if chart.historical:
-                    last = chart.historical[-1]
-                    if last.time > self._last_emitted_hist_time.get(tf, 0):
-                        self._last_emitted_hist_time[tf] = last.time
-                        await self._emit(
-                            "chart_candle",
-                            {
-                                "timeframe": tf,
-                                "candle": service.completed_point_to_payload(
-                                    last, chart.historical_last_time
-                                ),
-                            },
+                forming = self._forming_1m
+                if forming and sync.is_period_complete(forming):
+                    rolled = False
+                    try:
+                        await sync.on_period_complete(
+                            price, volume, minute_ohlc=minute_ohlc
                         )
-                new_live = await self._chart_live_payload(tf, is_new=True)
-                if new_live:
-                    await self._emit("chart_tick", {"timeframe": tf, "candle": new_live})
-                self._schedule_delayed_historical_reconcile()
-                return
+                        rolled = True
+                    except UpstoxAPIError as e:
+                        if (
+                            is_rate_limited()
+                            or self._rate_limited()
+                            or e.status_code == 429
+                        ):
+                            logger.debug("Chart period roll deferred (rate limit)")
+                        else:
+                            raise
+                    await session.commit()
+                    await self._refresh_chart_cache(session, tf)
 
-            updated = await sync.on_live_tick(price, volume, minute_ohlc=minute_ohlc)
-            await session.commit()
+                    if rolled:
+                        chart = await service.get_chart_split(
+                            self._settings.nifty_symbol, tf
+                        )
+                        if chart.historical:
+                            last = chart.historical[-1]
+                            if last.time > self._last_emitted_hist_time.get(tf, 0):
+                                self._last_emitted_hist_time[tf] = last.time
+                                await self._emit(
+                                    "chart_candle",
+                                    {
+                                        "timeframe": tf,
+                                        "candle": service.completed_point_to_payload(
+                                            last, chart.historical_last_time
+                                        ),
+                                    },
+                                )
+                        if chart.live:
+                            new_live = service.live_point_to_payload(
+                                chart.live, chart.historical_last_time
+                            )
+                            new_live = self._mark_live_tick_new(tf, new_live)
+                            await self._emit(
+                                "chart_tick",
+                                {"timeframe": tf, "candle": new_live},
+                            )
+                        self._schedule_delayed_historical_reconcile()
+                    else:
+                        tick = service.live_tick_payload_from_forming(
+                            forming_1m=self._forming_1m,
+                            timeframe=tf,
+                            historical_last_time=self._hist_last_time,
+                            curr_closed_1m_all=self._curr_closed_1m,
+                            prev_candles_tf=self._prev_candles_tf,
+                            dual=dual,
+                        )
+                        if tick:
+                            tick = self._mark_live_tick_new(tf, tick)
+                            await self._emit(
+                                "chart_tick", {"timeframe": tf, "candle": tick}
+                            )
+                    return
 
-            if updated:
-                self._forming_1m = updated
-            elif self._forming_1m is None:
-                await self._refresh_chart_cache(session, tf)
+                # Prefer in-memory forming (ahead of DB) so wick highs are not lost.
+                if self._forming_1m is not None:
+                    merged = CandleService.merge_forming_tick(
+                        self._forming_1m, price, minute_ohlc
+                    )
+                    await repo.update_forming_ohlc(
+                        self._settings.nifty_symbol,
+                        BASE_TIMEFRAME,
+                        open=merged.open,
+                        high=merged.high,
+                        low=merged.low,
+                        close=merged.close,
+                        volume=merged.volume,
+                    )
+                    await session.commit()
+                    self._forming_1m = merged
+                else:
+                    updated = await sync.on_live_tick(
+                        price, volume, minute_ohlc=minute_ohlc
+                    )
+                    await session.commit()
+                    if updated:
+                        self._forming_1m = updated
+                    elif self._forming_1m is None:
+                        await self._refresh_chart_cache(session, tf)
+            except Exception:
+                try:
+                    await session.rollback()
+                except Exception:
+                    logger.debug("Chart broadcast rollback failed", exc_info=True)
+                self._forming_1m = None
+                self._chart_cache_tf = None
+                raise
 
-            tick = service.live_tick_payload_from_forming(
-                forming_1m=self._forming_1m,
-                timeframe=tf,
-                historical_last_time=self._hist_last_time,
-                curr_closed_1m_all=self._curr_closed_1m,
-                prev_candles_tf=self._prev_candles_tf,
-                dual=dual,
-            )
-            if tick:
-                await self._emit("chart_tick", {"timeframe": tf, "candle": tick})
+    async def _broadcast_chart_live_locked(
+        self,
+        price: Decimal,
+        volume: int,
+        *,
+        minute_ohlc: MarketOhlcSnapshot | None = None,
+    ) -> None:
+        """Back-compat alias — prefer _broadcast_chart_live for full fast+persist path."""
+        await self._persist_chart_live_locked(
+            price, volume, minute_ohlc=minute_ohlc
+        )
 
     async def _handle_upstox_error(self, e: Exception) -> None:
         if not isinstance(e, UpstoxAPIError) or not e.is_unauthorized:
@@ -868,6 +1129,36 @@ class MarketMonitorService:
         await self._retry_pending_option_legs()
         return ce.premium, pe.premium
 
+    async def _maybe_retry_auto_buys(self, nifty_ltp: Decimal) -> None:
+        """Throttled: retry ACTIVE signals + mint dual-ready system buys on LTP ticks.
+
+        Candle-close dual scan alone is too slow when option confirms mid-bar —
+        Available trades can list while auto-buy waits for the next close.
+        """
+        now = datetime.utcnow()
+        if (
+            self._last_auto_buy_retry_at
+            and (now - self._last_auto_buy_retry_at).total_seconds() < 5
+        ):
+            return
+        self._last_auto_buy_retry_at = now
+        try:
+            from app.services.auto_trade import (
+                retry_pending_auto_buys,
+                scan_and_auto_execute_dual_confirms,
+            )
+
+            await retry_pending_auto_buys(nifty_ltp)
+            # Keep dual-scan cadence aligned with LTP retry (5s), not only candle close.
+            if (
+                self._last_dual_scan_at is None
+                or (now - self._last_dual_scan_at).total_seconds() >= 5
+            ):
+                self._last_dual_scan_at = now
+                await scan_and_auto_execute_dual_confirms(nifty_ltp)
+        except Exception:
+            logger.exception("Auto buy retry sweep failed")
+
     async def _retry_pending_option_legs(self) -> None:
         """If Nifty already confirmed, re-check ITM after option candle backfill/roll."""
         from app.core.domain.enums import Direction
@@ -940,26 +1231,23 @@ class MarketMonitorService:
             self._store_live_ltp(ce.instrument_key, ce_q.ltp)
         if pe_q:
             self._store_live_ltp(pe.instrument_key, pe_q.ltp)
-        if ce_q or pe_q:
-            self._strategy_engine.update_option_premiums(
-                ce_q.ltp if ce_q else ce.premium,
-                pe_q.ltp if pe_q else pe.premium,
-            )
-            if self._latest_nifty > 0:
-                emit_ts = datetime.utcnow()
-                if ce_q and ce:
-                    await self._emit_option_tick("CE", ce, ce_q.ltp, emit_ts, source="rest")
-                if pe_q and pe:
-                    await self._emit_option_tick("PE", pe, pe_q.ltp, emit_ts, source="rest")
-                await self._emit_market_options(
-                    float(self._latest_nifty), emit_ts, source="rest"
+        if (ce_q or pe_q) and self._latest_nifty > 0:
+            emit_ts = datetime.utcnow()
+            if ce_q:
+                await self._process_option_price_tick(
+                    "CE", ce, ce_q.ltp, ce_q.volume, emit_ts, source="rest"
+                )
+            if pe_q:
+                await self._process_option_price_tick(
+                    "PE", pe, pe_q.ltp, pe_q.volume, emit_ts, source="rest"
                 )
 
     async def _sync_order_statuses_if_due(self) -> None:
         now = datetime.utcnow()
+        # Pending option fills need fast reconciliation (was 45s — too slow).
         if (
             self._last_order_sync_at
-            and (now - self._last_order_sync_at).total_seconds() < 45
+            and (now - self._last_order_sync_at).total_seconds() < 5
         ):
             return
         self._last_order_sync_at = now
@@ -1043,6 +1331,13 @@ class MarketMonitorService:
 
         self._latest_nifty = nifty_quote.ltp
         self._store_live_ltp(self._settings.nifty_instrument_key, nifty_quote.ltp)
+        self._update_nifty_session_ohlc(
+            nifty_quote.ltp,
+            open_=nifty_quote.open,
+            high=nifty_quote.high,
+            low=nifty_quote.low,
+            close=nifty_quote.close,
+        )
 
         for key in instrument_keys:
             quote = resolve_quote(quotes, key)
@@ -1051,17 +1346,34 @@ class MarketMonitorService:
 
         ce_q = resolve_quote(quotes, ce_key) if ce_key else None
         pe_q = resolve_quote(quotes, pe_key) if pe_key else None
-        if ce_q or pe_q:
-            self._strategy_engine.update_option_premiums(
-                ce_q.ltp if ce_q else self._strategy_engine._current_ce.premium if self._strategy_engine._current_ce else Decimal("0"),
-                pe_q.ltp if pe_q else self._strategy_engine._current_pe.premium if self._strategy_engine._current_pe else Decimal("0"),
+        emit_ts = datetime.utcnow()
+        processed_option = False
+        if ce_q and self._strategy_engine._current_ce:
+            await self._process_option_price_tick(
+                "CE",
+                self._strategy_engine._current_ce,
+                ce_q.ltp,
+                ce_q.volume,
+                emit_ts,
+                source="rest",
             )
-
-        await self._emit_market_options(
-            float(nifty_quote.ltp),
-            datetime.utcnow(),
-            source="rest" if not self.ws_healthy else "websocket",
-        )
+            processed_option = True
+        if pe_q and self._strategy_engine._current_pe:
+            await self._process_option_price_tick(
+                "PE",
+                self._strategy_engine._current_pe,
+                pe_q.ltp,
+                pe_q.volume,
+                emit_ts,
+                source="rest",
+            )
+            processed_option = True
+        if not processed_option:
+            await self._emit_market_options(
+                float(nifty_quote.ltp),
+                emit_ts,
+                source="rest",
+            )
 
     async def _emit_option_tick(
         self,
@@ -1093,20 +1405,9 @@ class MarketMonitorService:
         *,
         source: str = "websocket",
     ) -> None:
-        if nifty > 0:
-            await self._ensure_itm_options(Decimal(str(nifty)))
-
+        """Push NIFTY/option LTPs immediately; defer ITM/quote REST so ticks never stall."""
         ce = self._strategy_engine._current_ce
         pe = self._strategy_engine._current_pe
-
-        if self._ws_feed and ce and pe:
-            self._ws_feed.set_instruments(self._instrument_keys())
-
-        if self._option_live_premium(ce) is None or self._option_live_premium(pe) is None:
-            if not is_rate_limited() and not self._rate_limited():
-                await self._refresh_option_quotes()
-            ce = self._strategy_engine._current_ce
-            pe = self._strategy_engine._current_pe
 
         nifty_norm = normalize_instrument_key(self._settings.nifty_instrument_key)
         option_ltps = {
@@ -1115,6 +1416,87 @@ class MarketMonitorService:
             if key != nifty_norm
         }
 
+        await self._emit(
+            "market_update",
+            {
+                "nifty": nifty,
+                "ce_premium": self._option_live_premium(ce),
+                "pe_premium": self._option_live_premium(pe),
+                "ce_strike": float(ce.strike_price) if ce else None,
+                "pe_strike": float(pe.strike_price) if pe else None,
+                "ce_symbol": ce.option_symbol if ce else None,
+                "pe_symbol": pe.option_symbol if pe else None,
+                "ce_instrument_key": ce.instrument_key if ce else None,
+                "pe_instrument_key": pe.instrument_key if pe else None,
+                "option_ltps": option_ltps,
+                "timestamp": ts.isoformat(),
+                "source": source,
+            },
+        )
+
+        if nifty > 0 and (
+            not self._market_options_maintain_task
+            or self._market_options_maintain_task.done()
+        ):
+            now = datetime.utcnow()
+            needs_options = (
+                self._strategy_engine._current_ce is None
+                or self._strategy_engine._current_pe is None
+                or not self._itm_strikes_current(Decimal(str(nifty)))
+                or self._option_live_premium(self._strategy_engine._current_ce) is None
+                or self._option_live_premium(self._strategy_engine._current_pe) is None
+                or not self._chain_instrument_keys
+            )
+            due = (
+                self._last_market_options_maintain_at is None
+                or (now - self._last_market_options_maintain_at).total_seconds() >= 5
+            )
+            if needs_options or due:
+                self._last_market_options_maintain_at = now
+                self._market_options_maintain_task = asyncio.create_task(
+                    self._maintain_market_options(Decimal(str(nifty)), source=source)
+                )
+
+    async def _maintain_market_options(
+        self, nifty_spot: Decimal, *, source: str = "websocket"
+    ) -> None:
+        """Background: roll ITM strikes, warm chain, fill missing premiums — never on tick path."""
+        try:
+            await self._ensure_itm_options(nifty_spot)
+            await self._maybe_refresh_chain_instruments(nifty_spot)
+
+            ce = self._strategy_engine._current_ce
+            pe = self._strategy_engine._current_pe
+            if self._ws_feed and ce and pe:
+                self._ws_feed.set_instruments(self._instrument_keys())
+
+            if self._option_live_premium(ce) is None or self._option_live_premium(pe) is None:
+                if not is_rate_limited() and not self._rate_limited():
+                    await self._refresh_option_quotes()
+
+            # Re-emit once after maintenance so UI picks up new keys/premiums.
+            await self._emit_market_options_snapshot(
+                float(nifty_spot), datetime.utcnow(), source=source
+            )
+        except Exception:
+            logger.debug("Market options maintenance failed", exc_info=True)
+
+    async def _emit_market_options_snapshot(
+        self,
+        nifty: float,
+        ts: datetime,
+        *,
+        source: str = "websocket",
+    ) -> None:
+        """Emit only — no maintenance (avoids recursion from maintain → emit)."""
+        ce = self._strategy_engine._current_ce
+        pe = self._strategy_engine._current_pe
+        nifty_norm = normalize_instrument_key(self._settings.nifty_instrument_key)
+        option_ltps = {
+            key: float(ltp)
+            for key, ltp in self._live_ltps.items()
+            if key != nifty_norm
+        }
         await self._emit(
             "market_update",
             {
@@ -1178,6 +1560,13 @@ class MarketMonitorService:
             return
 
         self._latest_nifty = nifty_quote.ltp
+        self._update_nifty_session_ohlc(
+            nifty_quote.ltp,
+            open_=nifty_quote.open,
+            high=nifty_quote.high,
+            low=nifty_quote.low,
+            close=nifty_quote.close,
+        )
         if not self._strategy_engine._current_ce or not self._strategy_engine._current_pe:
             await self._refresh_itm_options(nifty_quote.ltp)
             instrument_keys = self._instrument_keys()
@@ -1185,14 +1574,31 @@ class MarketMonitorService:
         if self._ws_feed:
             self._ws_feed.set_instruments(instrument_keys)
 
+        ce = self._strategy_engine._current_ce
+        pe = self._strategy_engine._current_pe
+        ce_q = resolve_quote(quotes, ce.instrument_key) if ce else None
+        pe_q = resolve_quote(quotes, pe.instrument_key) if pe else None
         if not self._ws_feed or self._ws_stale():
             self._sync_algo_timeframe(ts)
             completed = self._aggregator.update("NIFTY", nifty_quote.ltp, nifty_quote.volume, ts)
             if completed:
                 await self._on_candle_close(completed)
+            if ce and ce_q:
+                self._store_live_ltp(ce.instrument_key, ce_q.ltp)
+                await self._process_option_price_tick(
+                    "CE", ce, ce_q.ltp, ce_q.volume, ts, source="rest"
+                )
+            if pe and pe_q:
+                self._store_live_ltp(pe.instrument_key, pe_q.ltp)
+                await self._process_option_price_tick(
+                    "PE", pe, pe_q.ltp, pe_q.volume, ts, source="rest"
+                )
             await self._broadcast_chart_live(nifty_quote.ltp, nifty_quote.volume)
 
-        await self._emit_market_options(float(nifty_quote.ltp), ts, source="rest")
+        if self.ws_healthy:
+            await self._emit_market_options(float(nifty_quote.ltp), ts, source="rest")
+        elif not ce_q and not pe_q:
+            await self._emit_market_options(float(nifty_quote.ltp), ts, source="rest")
 
     def _instrument_keys(self) -> list[str]:
         keys = [self._settings.nifty_instrument_key]
@@ -1201,7 +1607,123 @@ class MarketMonitorService:
         if self._strategy_engine._current_pe:
             keys.append(self._strategy_engine._current_pe.instrument_key)
         keys.extend(self._order_instrument_keys)
+        keys.extend(self._chain_instrument_keys)
         return filter_api_instrument_keys(keys)
+
+    def apply_chain_grid(self, grid: dict, nifty_spot: Decimal) -> None:
+        """Subscribe WS from an already-fetched chain grid — no extra Upstox call."""
+        keys: list[str] = []
+        meta: dict[str, dict] = {}
+        for section in ("below_spot", "above_spot"):
+            for row in grid.get(section, []):
+                for leg_key in ("ce", "pe"):
+                    leg = row.get(leg_key)
+                    if not leg or not leg.get("instrument_key"):
+                        continue
+                    raw_key = str(leg["instrument_key"])
+                    if not raw_key:
+                        continue
+                    norm = normalize_instrument_key(raw_key)
+                    keys.append(raw_key)
+                    meta[norm] = {
+                        "direction": leg.get("option_type") or leg_key.upper(),
+                        "symbol": leg.get("option_symbol"),
+                        "strike": leg.get("strike_price"),
+                    }
+                    premium = leg.get("premium")
+                    if premium and float(premium) > 0:
+                        self._live_ltps[norm] = Decimal(str(premium))
+
+        deduped = list(dict.fromkeys(keys))
+        if not deduped:
+            # Never poison the cache / WS with hollow fallback strikes (no keys).
+            logger.info(
+                "Option chain grid has no instrument keys — keeping prior WS subscriptions"
+            )
+            return
+
+        changed = deduped != self._chain_instrument_keys
+        self._chain_instrument_keys = deduped
+        self._chain_leg_meta = meta
+        self._chain_spot_anchor = nifty_spot
+        self._chain_grid_cache = grid
+
+        if changed and self._ws_feed:
+            self._ws_feed.set_instruments(self._instrument_keys())
+            logger.info("Option chain WS subscribe: %d legs @ spot %s", len(deduped), nifty_spot)
+
+    async def warm_option_chain(self, *, depth: int | None = None, attempts: int = 4) -> bool:
+        """Fetch a real option chain after boot — retries until instrument keys exist."""
+        depth = depth if depth is not None else self._chain_depth
+        if self._latest_nifty <= 0:
+            return False
+        for i in range(max(1, attempts)):
+            try:
+                await self.refresh_chain_instruments(self._latest_nifty, depth=depth)
+                if self._chain_instrument_keys:
+                    logger.info(
+                        "Option chain warm — %d legs ready (attempt %s)",
+                        len(self._chain_instrument_keys),
+                        i + 1,
+                    )
+                    return True
+            except Exception as exc:
+                logger.warning("Option chain warm attempt %s failed: %s", i + 1, exc)
+            await asyncio.sleep(1.5 * (i + 1))
+        logger.warning("Option chain warm failed — chain may show empty LTPs until retry")
+        return False
+
+    async def refresh_chain_instruments(
+        self, nifty_spot: Decimal, *, depth: int | None = None
+    ) -> None:
+        """Subscribe WS to all option-chain legs around spot (CE+PE × depth)."""
+        depth = depth if depth is not None else self._chain_depth
+        depth = max(1, min(int(depth), 8))
+        self._chain_depth = depth
+
+        if not self._option_resolver:
+            from app.container import create_services
+
+            self._option_resolver = create_services()["option_resolver"]
+
+        try:
+            grid = await self._option_resolver.resolve_option_chain_grid(
+                nifty_spot, depth=depth
+            )
+        except Exception as exc:
+            logger.debug("Option chain instrument refresh skipped: %s", exc)
+            return
+
+        self.apply_chain_grid(grid, nifty_spot)
+
+    async def _maybe_refresh_chain_instruments(self, nifty_spot: Decimal) -> None:
+        """Refresh chain legs when spot drifts — throttled to avoid API spam."""
+        if self._chain_depth <= 0:
+            return
+        interval = Decimal(str(self._settings.strike_interval))
+        half = interval / 2
+        if not self._chain_instrument_keys:
+            # Boot / hollow fallback: warm once (retries inside), don't hammer every tick.
+            if not self._chain_warm_task or self._chain_warm_task.done():
+                self._chain_warm_task = asyncio.create_task(
+                    self.warm_option_chain(depth=self._chain_depth)
+                )
+            return
+        if self._chain_spot_anchor is None:
+            await self.refresh_chain_instruments(nifty_spot, depth=self._chain_depth)
+            return
+        if abs(nifty_spot - self._chain_spot_anchor) < half:
+            return
+        if self._chain_refresh_task and not self._chain_refresh_task.done():
+            return
+
+        async def _run() -> None:
+            try:
+                await self.refresh_chain_instruments(nifty_spot, depth=self._chain_depth)
+            except Exception as exc:
+                logger.debug("Deferred chain refresh failed: %s", exc)
+
+        self._chain_refresh_task = asyncio.create_task(_run())
 
     def _ws_stale(self) -> bool:
         if not self._last_ws_tick_at:
@@ -1209,60 +1731,106 @@ class MarketMonitorService:
         return (datetime.utcnow() - self._last_ws_tick_at).total_seconds() > self.WS_STALE_SECONDS
 
     async def _on_candle_close(self, candle: Candle) -> None:
-        signals, events = await self._strategy_engine.on_nifty_candle_close(candle)
-        reconcile_events, reconcile_signals = await self._reconcile_confirmed_setups(
-            candle.timeframe
-        )
-        events.extend(reconcile_events)
-        signals.extend(reconcile_signals)
+        async with self._strategy_db_lock:
+            signals, events = await self._strategy_engine.on_nifty_candle_close(candle)
+            reconcile_events, reconcile_signals = await self._reconcile_confirmed_setups(
+                candle.timeframe
+            )
+            events.extend(reconcile_events)
+            signals.extend(reconcile_signals)
 
-        await self._emit("candle_close", {
-            "symbol": candle.symbol,
-            "timeframe": candle.timeframe,
-            "close": float(candle.close),
-            "timestamp": candle.timestamp.isoformat(),
-        })
-        for event in events:
-            event.setup._event_type = event.event_type  # type: ignore[attr-defined]
-            await self._emit("trade_setup", event.setup)
-            if event.event_type == "setup_confirmed" and self._alert_engine:
-                await self._alert_engine.process_breakout(event.setup)
-        for signal in signals:
-            await self._emit("trade_signal", signal)
-        await self._commit_db()
+            await self._emit("candle_close", {
+                "symbol": candle.symbol,
+                "timeframe": candle.timeframe,
+                "close": float(candle.close),
+                "timestamp": candle.timestamp.isoformat(),
+            })
+            for event in events:
+                event.setup._event_type = event.event_type  # type: ignore[attr-defined]
+                await self._emit("trade_setup", event.setup)
+                if event.event_type == "setup_confirmed" and self._alert_engine:
+                    await self._alert_engine.process_breakout(event.setup)
+            for signal in signals:
+                await self._emit("trade_signal", signal)
+            if not signals:
+                # Same fallback as option candle close: dashboard dual-ready
+                # must still mint a system buy when the live pipeline missed it.
+                from app.services.auto_trade import scan_and_auto_execute_dual_confirms
+
+                now = datetime.utcnow()
+                if (
+                    self._last_dual_scan_at is None
+                    or (now - self._last_dual_scan_at).total_seconds() >= 5
+                ):
+                    self._last_dual_scan_at = now
+                    asyncio.create_task(
+                        scan_and_auto_execute_dual_confirms(
+                            self._latest_nifty or Decimal("0")
+                        )
+                    )
+            await self._commit_db()
 
     async def _reconcile_confirmed_setups(self, timeframe: str) -> tuple[list, list]:
-        from app.core.domain.enums import Direction
-        from app.infrastructure.database.repositories.candle_repository import CandleRepository
+        from app.core.domain.enums import AssetType, Direction
         from app.infrastructure.database.repositories.trade_repository import TradeSetupRepository
+        from app.services.dual_confirm_context import (
+            load_nifty_session_candles,
+            load_option_session_candles,
+        )
         from app.services.setup_scanner import reconcile_pending_setups
         from app.services.strategy_engine import StrategyEvent
+        from app.services.market_session import get_dual_chart_sessions
 
         if self._db_session is None:
             return [], []
 
-        candle_service = CandleService(CandleRepository(self._db_session), self._market_data)
-        candles = await candle_service.get_candles(self._settings.nifty_symbol, timeframe)
+        dual = get_dual_chart_sessions()
+        # Same closed current-session 1m→TF series as Available trades / auto-buy.
+        candles = await load_nifty_session_candles(
+            self._db_session, timeframe, dual.current
+        )
+        option_candles_by_key = await load_option_session_candles(
+            self._db_session, timeframe, dual.current
+        )
         setup_repo = TradeSetupRepository(self._db_session)
-        confirmed = await reconcile_pending_setups(setup_repo, candles, timeframe)
+        confirmed = await reconcile_pending_setups(
+            setup_repo,
+            candles,
+            timeframe,
+            option_candles_by_key=option_candles_by_key,
+        )
         events: list = []
         signals: list = []
         for setup in confirmed:
             events.append(StrategyEvent("setup_confirmed", setup))
-            if setup.direction.value == "CE":
-                self._strategy_engine._state.nifty_ce_setup = setup
-                self._strategy_engine._state.nifty_ce_confirmed = True
-                signal = await self._strategy_engine._sync_option_leg_after_nifty(
-                    Direction.CE
-                )
-            else:
-                self._strategy_engine._state.nifty_pe_setup = setup
-                self._strategy_engine._state.nifty_pe_confirmed = True
-                signal = await self._strategy_engine._sync_option_leg_after_nifty(
-                    Direction.PE
-                )
-            if signal:
-                signals.append(signal)
+            if setup.asset_type == AssetType.NIFTY:
+                if setup.direction.value == "CE":
+                    self._strategy_engine._state.nifty_ce_setup = setup
+                    self._strategy_engine._state.nifty_ce_confirmed = True
+                    signal = await self._strategy_engine._sync_option_leg_after_nifty(
+                        Direction.CE
+                    )
+                else:
+                    self._strategy_engine._state.nifty_pe_setup = setup
+                    self._strategy_engine._state.nifty_pe_confirmed = True
+                    signal = await self._strategy_engine._sync_option_leg_after_nifty(
+                        Direction.PE
+                    )
+                if signal:
+                    signals.append(signal)
+            elif setup.asset_type == AssetType.OPTION:
+                if setup.direction == Direction.CE:
+                    self._strategy_engine._state.option_ce_setup = setup
+                    if self._strategy_engine._state.nifty_ce_confirmed:
+                        signal = await self._strategy_engine._generate_signal(Direction.CE)
+                        if signal:
+                            signals.append(signal)
+                else:
+                    self._strategy_engine._state.option_pe_setup = setup
+                    if self._strategy_engine._state.nifty_pe_confirmed:
+                        signal = await self._strategy_engine._generate_signal(Direction.PE)
+                        if signal:
+                            signals.append(signal)
         return events, signals
 
     async def _commit_db(self) -> None:
@@ -1294,3 +1862,63 @@ class MarketMonitorService:
     @property
     def latest_nifty(self) -> Decimal:
         return self._latest_nifty
+
+    def _update_nifty_session_ohlc(
+        self,
+        price: Decimal,
+        *,
+        day_ohlc: MarketOhlcSnapshot | None = None,
+        open_: Decimal | None = None,
+        high: Decimal | None = None,
+        low: Decimal | None = None,
+        close: Decimal | None = None,
+    ) -> None:
+        """Keep today's NIFTY open/high/low for dashboard — never stub all to LTP."""
+        if price <= 0:
+            return
+        if day_ohlc is not None:
+            open_ = day_ohlc.open
+            high = day_ohlc.high
+            low = day_ohlc.low
+            close = day_ohlc.close
+
+        if open_ is not None and open_ > 0 and (
+            self._nifty_day_open is None or self._nifty_day_open <= 0
+        ):
+            self._nifty_day_open = open_
+
+        highs = [price]
+        if high is not None and high > 0:
+            highs.append(high)
+        if self._nifty_day_high is not None and self._nifty_day_high > 0:
+            highs.append(self._nifty_day_high)
+        self._nifty_day_high = max(highs)
+
+        lows = [price]
+        if low is not None and low > 0:
+            lows.append(low)
+        if self._nifty_day_low is not None and self._nifty_day_low > 0:
+            lows.append(self._nifty_day_low)
+        self._nifty_day_low = min(lows)
+
+        if close is not None and close > 0:
+            self._nifty_day_close = close
+        else:
+            self._nifty_day_close = price
+
+        if self._nifty_day_open is None or self._nifty_day_open <= 0:
+            self._nifty_day_open = price
+
+    @property
+    def nifty_session_ohlc(self) -> tuple[Decimal, Decimal, Decimal, Decimal] | None:
+        """(open, high, low, close) for the session, or None until first NIFTY tick."""
+        if self._latest_nifty <= 0:
+            return None
+        high = self._nifty_day_high or self._latest_nifty
+        low = self._nifty_day_low or self._latest_nifty
+        open_ = self._nifty_day_open or self._latest_nifty
+        close = self._nifty_day_close or self._latest_nifty
+        # Keep range coherent with live LTP.
+        high = max(high, self._latest_nifty)
+        low = min(low, self._latest_nifty) if low > 0 else self._latest_nifty
+        return open_, high, low, close

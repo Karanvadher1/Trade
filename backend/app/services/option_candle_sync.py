@@ -89,11 +89,16 @@ async def sync_itm_option_candles(
     market_data: UpstoxMarketDataService,
     option_candle_repo: IOptionCandleRepository,
 ) -> int:
+    """Sync algo TF candles and 1m (for 1m→TF dual-confirm aggregation)."""
     total = 0
+    timeframes = [timeframe]
+    if timeframe != "1m":
+        timeframes.append("1m")
     for opt in (ce, pe):
         if opt is None:
             continue
-        total += await sync_option_intraday_candles(
-            opt, timeframe, market_data, option_candle_repo
-        )
+        for tf in timeframes:
+            total += await sync_option_intraday_candles(
+                opt, tf, market_data, option_candle_repo
+            )
     return total

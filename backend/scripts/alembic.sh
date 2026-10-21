@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run alembic with the project venv (SQLAlchemy 2.x). Do NOT use system alembic.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-cd "$ROOT"
+# This script lives in backend/scripts/ — project root is the parent directory.
+BACKEND_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$BACKEND_ROOT"
 
 if [[ ! -x .venv/bin/alembic ]]; then
   echo "Creating backend/.venv and installing deps..."

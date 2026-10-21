@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FlaskConical, Zap } from "lucide-react";
 import { api } from "@/api/client";
 import { useAppSettings } from "@/hooks/useAppSettings";
-import { refreshAfterTradingModeChange } from "@/lib/refetchTradingData";
+import { refreshAfterTradingModeChange } from "@/live";
 import type { AppSettings } from "@/types";
 import { cn } from "@/lib/utils";
 
@@ -22,7 +22,7 @@ export function TradingModeToggle() {
         sandbox?: boolean;
       }>;
     },
-    staleTime: 0,
+    staleTime: 30_000,
   });
 
   const ipBlocked = auth?.api_access_blocked === true;

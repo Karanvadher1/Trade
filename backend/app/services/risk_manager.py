@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from app.config import get_settings
 from app.core.exceptions import RiskLimitError
 from app.services.app_settings import get_effective_settings
+from app.services.market_session import is_trading_window_open
 
 
 @dataclass
@@ -95,6 +96,13 @@ class RiskManagerService:
 
     def validate_order(self, today_executions: int, today_pnl: float) -> None:
         from app.services.trading_mode import is_paper_trading
+
+        if not is_trading_window_open():
+            app = get_settings()
+            raise RiskLimitError(
+                f"Buying is only allowed between {app.trade_start_time} and "
+                f"{app.trade_end_time} IST"
+            )
 
         can_trade, reason = self.can_emit_signal(
             today_executions=today_executions,

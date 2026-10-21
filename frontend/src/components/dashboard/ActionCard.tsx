@@ -1,24 +1,76 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
+import { Check, Square, X } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { api } from "@/api/client";
-import { refetchTradingData } from "@/lib/refetchTradingData";
-import { cn, formatCurrency, formatNumber } from "@/lib/utils";
+import { refetchTradingData } from "@/live";
+import { cn, formatCurrency, formatIstTime, formatNumber } from "@/lib/utils";
 import { lookupOptionLtp, useMarketStore } from "@/stores/marketStore";
 import type { ActionItem } from "@/types/actionQueue";
+import type { BuyChecklistItem } from "@/types";
 import {
   defaultSellTarget,
   defaultStopLoss,
   heldLongQuantity,
-  isOpenLongPosition,
   needsSellPlacement,
   sellableQuantity,
 } from "@/lib/tradeUtils";
 import type { PlaceOrderConfig } from "./placeOrderTypes";
 import type { ExitOrdersConfig } from "./exitOrderTypes";
 import { ModifyOrderDialog } from "./ModifyOrderDialog";
+
+function BuyChecklist({ items }: { items: BuyChecklistItem[] }) {
+  if (!items.length) return null;
+  const doneCount = items.filter((i) => i.done).length;
+  const next = items.find((i) => !i.done);
+  return (
+    <div className="mt-1.5 pt-1.5 border-t border-border/60 space-y-1">
+      <p className="text-[10px] text-muted-foreground tabular-nums">
+        Criteria · {doneCount}/{items.length}
+        {next ? ` · next: ${next.label}` : " · all clear"}
+      </p>
+      <ul className="space-y-0.5">
+        {items.map((item) => (
+          <li
+            key={item.id}
+            className={cn(
+              "flex items-start gap-1.5 text-[11px] leading-snug",
+              item.done ? "text-muted-foreground" : "text-foreground"
+            )}
+            title={item.detail ?? undefined}
+          >
+            <span
+              className={cn(
+                "mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border",
+                item.done
+                  ? "border-green-500/70 bg-green-500/15 text-green-500"
+                  : "border-muted-foreground/40"
+              )}
+              aria-checked={item.done}
+              role="checkbox"
+            >
+              {item.done ? (
+                <Check className="h-2.5 w-2.5" strokeWidth={3} />
+              ) : (
+                <Square className="h-2.5 w-2.5 opacity-0" />
+              )}
+            </span>
+            <span className="min-w-0">
+              <span>{item.label}</span>
+              {!item.done && item.detail ? (
+                <span className="block text-[10px] text-muted-foreground truncate">
+                  {item.detail}
+                </span>
+              ) : null}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 interface Props {
   item: ActionItem;
@@ -30,6 +82,8 @@ interface Props {
   compact?: boolean;
   onPlaceOrder: (config: PlaceOrderConfig) => void;
   onSetExitOrders?: (config: ExitOrdersConfig) => void;
+  /** Remove this card from Available trades (X). */
+  onDismiss?: () => void;
 }
 
 function useLiveDirectionLtp(direction: string): number | null {
@@ -63,10 +117,17 @@ function formatStrike(strike: number | null): string {
     : formatNumber(strike);
 }
 
-function buildBuyConfig(item: ActionItem, lotSize: number): PlaceOrderConfig | null {
+function buildBuyConfig(
+  item: ActionItem,
+  lotSize: number,
+  live?: {
+    instrumentKey?: string | null;
+    optionSymbol?: string | null;
+  }
+): PlaceOrderConfig | null {
   if (item.type !== "signal") return null;
   return {
-    symbol: item.optionSymbol,
+    symbol: live?.optionSymbol || item.optionSymbol,
     direction: item.direction,
     strike: item.strikePrice,
     ltp: item.currentLtp,
@@ -88,6 +149,15 @@ function buildBuyConfig(item: ActionItem, lotSize: number): PlaceOrderConfig | n
             niftyLtp: item.setup.breakout_price,
             timeframe: item.timeframe,
             setupId: item.setup.id,
+            instrumentKey:
+              live?.instrumentKey ||
+              item.signal?.instrument_key ||
+              undefined,
+            optionSymbol:
+              live?.optionSymbol ||
+              item.optionSymbol ||
+              item.signal?.option_symbol ||
+              undefined,
           },
   };
 }
@@ -134,11 +204,16 @@ export function ActionCard({
   compact = false,
   onPlaceOrder,
   onSetExitOrders = () => {},
+  onDismiss,
 }: Props) {
   const queryClient = useQueryClient();
   const directionLtp = useLiveDirectionLtp(item.direction);
   const ceStrike = useMarketStore((s) => s.ceStrike);
   const peStrike = useMarketStore((s) => s.peStrike);
+  const ceInstrumentKey = useMarketStore((s) => s.ceInstrumentKey);
+  const peInstrumentKey = useMarketStore((s) => s.peInstrumentKey);
+  const ceSymbol = useMarketStore((s) => s.ceSymbol);
+  const peSymbol = useMarketStore((s) => s.peSymbol);
   const { data: market } = useQuery({
     queryKey: ["market"],
     queryFn: api.getMarketOverview,
@@ -162,11 +237,21 @@ export function ActionCard({
       return api.ignoreSignal(item.signalId);
     },
     onSuccess: async () => {
-      setMessage("Signal ignored");
+      setMessage(null);
+      await queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
+      await queryClient.invalidateQueries({ queryKey: ["chart-trade-overlay"] });
       await invalidateAll();
     },
     onError: (err: Error) => setMessage(err.message),
   });
+
+  const dismissTrade = () => {
+    // Remove from UI immediately (survives overlay polling).
+    onDismiss?.();
+    if (item.type === "signal" && item.signalId) {
+      ignoreMutation.mutate();
+    }
+  };
 
   const cancelPendingMutation = useMutation({
     mutationFn: () => {
@@ -208,7 +293,14 @@ export function ActionCard({
   });
 
   const openBuy = () => {
-    const config = buildBuyConfig(item, lotSize);
+    const liveKey =
+      item.direction === "CE" ? ceInstrumentKey : peInstrumentKey;
+    const liveSym =
+      item.direction === "CE" ? ceSymbol : peSymbol;
+    const config = buildBuyConfig(item, lotSize, {
+      instrumentKey: liveKey,
+      optionSymbol: liveSym || item.optionSymbol,
+    });
     if (config) onPlaceOrder(config);
   };
 
@@ -217,23 +309,36 @@ export function ActionCard({
     if (config) onSetExitOrders(config);
   };
 
+  const buyCriteriaMet =
+    item.type !== "signal" ||
+    !item.buyChecklist ||
+    item.buyChecklist.length === 0 ||
+    item.buyChecklist.every((criterion) => criterion.done);
+  const nextBuyCriterion =
+    item.type === "signal"
+      ? item.buyChecklist?.find((criterion) => !criterion.done)
+      : undefined;
+
   const renderActions = () => {
     if (item.type === "signal") {
       return (
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" disabled={!canPlaceOrders} onClick={openBuy}>
+          <Button
+            size="sm"
+            disabled={!canPlaceOrders || !buyCriteriaMet}
+            title={
+              !buyCriteriaMet
+                ? nextBuyCriterion
+                  ? `Waiting: ${nextBuyCriterion.label}${
+                      nextBuyCriterion.detail ? ` — ${nextBuyCriterion.detail}` : ""
+                    }`
+                  : "Waiting for remaining buy criteria"
+                : undefined
+            }
+            onClick={openBuy}
+          >
             Buy
           </Button>
-          {item.signalId && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={ignoreMutation.isPending}
-              onClick={() => ignoreMutation.mutate()}
-            >
-              Ignore
-            </Button>
-          )}
           <Link to="/chart" className={buttonVariants({ size: "sm", variant: "ghost" })}>
             Chart
           </Link>
@@ -363,12 +468,18 @@ export function ActionCard({
     if (item.type !== "in_position" && item.type !== "broker_position") return null;
     const qty = item.quantity;
     const entry = item.entryPrice;
+    const purchasedAt = item.purchasedAt;
     return (
       <p className="text-xs text-muted-foreground tabular-nums mt-0.5 truncate">
         <span className="text-foreground/90">
           Qty {qty}
           {entry != null ? ` @ ${formatCurrency(entry)}` : ""}
         </span>
+        {purchasedAt && (
+          <span className="text-muted-foreground/80 ml-1.5">
+            · Bought {formatIstTime(purchasedAt)}
+          </span>
+        )}
         {item.unrealizedPnl != null && (
           <span
             className={cn(
@@ -448,7 +559,7 @@ export function ActionCard({
     <>
       <div
         id={`action-${item.id}`}
-        className={cardClass}
+        className={cn(cardClass, item.type === "signal" && onDismiss && "relative pr-7")}
         onClick={
           isPosition && canPlaceOrders
             ? openExitOrders
@@ -476,6 +587,21 @@ export function ActionCard({
         role={isPosition || isPending ? "button" : undefined}
         tabIndex={isPosition && canPlaceOrders ? 0 : isPending ? 0 : undefined}
       >
+        {item.type === "signal" && onDismiss && (
+          <button
+            type="button"
+            className="absolute top-0.5 right-0 z-10 rounded p-1 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+            title="Remove from list"
+            aria-label="Remove trade from list"
+            disabled={ignoreMutation.isPending}
+            onClick={(e) => {
+              e.stopPropagation();
+              dismissTrade();
+            }}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
         {item.type === "signal" ? (
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0 flex-1">
@@ -535,6 +661,9 @@ export function ActionCard({
             </div>
             <div className="shrink-0 pl-1">{renderActions()}</div>
           </div>
+        )}
+        {item.type === "signal" && item.buyChecklist && item.buyChecklist.length > 0 && (
+          <BuyChecklist items={item.buyChecklist} />
         )}
         {message && (
           <p

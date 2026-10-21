@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   createChart,
   type IChartApi,
@@ -10,27 +9,35 @@ import {
   ColorType,
   TickMarkType,
 } from "lightweight-charts";
-import { Maximize2, Minimize2 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { ChartBreakoutLines } from "@/components/chart/ChartBreakoutLines";
 import { ChartSupportResistanceLines } from "@/components/chart/ChartSupportResistanceLines";
-import { CANDLE_UP_COLOR, getChartTheme } from "@/lib/chartTheme";
+import {
+  ChartToolbar,
+  CHART_TIMEFRAMES,
+  type ChartTimeframe,
+} from "@/components/chart/ChartToolbar";
+import { CANDLE_UP_COLOR, LIVE_LABEL_DOWN, LIVE_LABEL_UP, getChartTheme } from "@/lib/chartTheme";
 import { useThemeStore } from "@/stores/themeStore";
 import {
   useMarketStore,
-  lookupOptionLtp,
   setChartTickListener,
   type ChartCandleUpdate,
+  type ChartRefreshUpdate,
 } from "@/stores/marketStore";
-import { formatNumber } from "@/lib/utils";
-import { SymbolLtp } from "@/components/ui/SymbolLtp";
-
-const CHART_TIMEFRAMES = ["1m", "3m", "5m", "15m", "30m"] as const;
-type ChartTimeframe = (typeof CHART_TIMEFRAMES)[number];
+import { formatNumber, parseUtcIso } from "@/lib/utils";
 const DEFAULT_TIMEFRAME: ChartTimeframe = "3m";
 const CHART_TF_STORAGE_KEY = "trade-chart-timeframe";
+const TF_MINUTES: Record<ChartTimeframe, number> = {
+  "1m": 1,
+  "3m": 3,
+  "5m": 5,
+  "15m": 15,
+  "30m": 30,
+};
+/** NSE cash session open — candle buckets align here (matches backend). */
+const MARKET_OPEN_MINS = 9 * 60 + 15;
+const IST_TZ = "Asia/Kolkata";
 
 function readStoredTimeframe(): ChartTimeframe {
   try {
@@ -52,6 +59,64 @@ function storeTimeframe(tf: ChartTimeframe) {
   }
 }
 const CHART_HEIGHT = 520;
+
+function parseCandleStartMs(timestamp: string | null | undefined): number | null {
+  if (!timestamp) return null;
+  const ms = parseUtcIso(timestamp).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** Current IST wall-clock parts (hour/minute/second). */
+function istClockParts(nowMs: number): { hour: number; minute: number; second: number } {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: IST_TZ,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(nowMs));
+  const num = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value ?? "0");
+  return { hour: num("hour") % 24, minute: num("minute"), second: num("second") };
+}
+
+/**
+ * Ms until the current TF candle closes.
+ * Prefer live bucket `timestamp` (period open); fall back to IST 09:15-aligned clock.
+ */
+function msUntilCandleClose(
+  timeframe: ChartTimeframe,
+  liveTimestamp: string | null | undefined,
+  nowMs = Date.now()
+): number {
+  const periodMs = TF_MINUTES[timeframe] * 60_000;
+  const startMs = parseCandleStartMs(liveTimestamp);
+  if (startMs != null) {
+    const endMs = startMs + periodMs;
+    // If timestamp is stale/past (missed roll), fall through to clock alignment.
+    if (endMs > nowMs - 1500) {
+      return Math.max(0, endMs - nowMs);
+    }
+  }
+
+  const { hour, minute, second } = istClockParts(nowMs);
+  const candleMins = hour * 60 + minute;
+  const minsFromOpen = candleMins - MARKET_OPEN_MINS;
+  if (minsFromOpen < 0) return 0;
+
+  const minutes = TF_MINUTES[timeframe];
+  const intoBucket = minsFromOpen % minutes;
+  const secsLeftInMinute = 60 - second;
+  const wholeMinutesLeft = minutes - intoBucket - 1;
+  return Math.max(0, wholeMinutesLeft * 60_000 + secsLeftInMinute * 1000);
+}
+
+function formatCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
 
 interface HoverOhlc {
   open: number;
@@ -75,31 +140,9 @@ interface CandleRow {
   chart_time?: number;
 }
 
-interface HistoricalResponse {
-  timeframe: string;
-  market_open: boolean;
-  source: string;
-  paper_trading: boolean;
-  sessions: { date: string; role: string }[];
-  boundary_index: number;
-  historical_last_time: number;
-  candles: CandleRow[];
-}
-
-interface LiveResponse {
-  timeframe: string;
-  market_open: boolean;
-  source: string;
-  historical_last_time: number;
-  candle: CandleRow | null;
-}
-
 interface ChartLoadResponse {
   timeframe: string;
-  market_open: boolean;
   source: string;
-  paper_trading: boolean;
-  sessions: { date: string; role: string }[];
   boundary_index: number;
   historical_last_time: number;
   historical: { candles: CandleRow[] };
@@ -171,29 +214,15 @@ function buildSeriesData(
   return { bars, liveBar: toBar(live) };
 }
 
-/** Zoom to today's session; user can scroll left to see the previous day. */
-function focusTodaySession(
-  chart: IChartApi,
-  boundaryIndex: number,
-  historicalCount: number,
-  hasLive: boolean
-) {
-  const startIdx = boundaryIndex > 0 ? boundaryIndex : 0;
-  const endIdx = historicalCount - 1 + (hasLive ? 1 : 0);
-  if (historicalCount === 0) return;
-
-  if (endIdx < startIdx) {
-    chart.timeScale().fitContent();
-    return;
+function normalizeBars(bars: CandlestickData[]): CandlestickData[] {
+  const byTime = new Map<number, CandlestickData>();
+  for (const bar of bars) {
+    byTime.set(bar.time as number, bar);
   }
-
-  chart.timeScale().setVisibleLogicalRange({
-    from: startIdx,
-    to: endIdx + 1,
-  });
+  return [...byTime.values()].sort((a, b) => (a.time as number) - (b.time as number));
 }
 
-export function ChartPage() {
+export const ChartPage = memo(function ChartPage() {
   const chartShellRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -207,27 +236,48 @@ export function ChartPage() {
 
   const [timeframe, setTimeframe] = useState<ChartTimeframe>(readStoredTimeframe);
   const [chartReady, setChartReady] = useState(false);
+  const [paintEpoch, setPaintEpoch] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [hoverOhlc, setHoverOhlc] = useState<HoverOhlc | null>(null);
   const [data, setData] = useState<ChartLoadResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  // Imperative overlays — avoid setState on tick/hover (closes native <select>).
+  const liveBadgeRef = useRef<HTMLDivElement>(null);
+  const liveBadgeInnerRef = useRef<HTMLDivElement>(null);
+  const liveBadgePriceRef = useRef<HTMLDivElement>(null);
+  const liveBadgeCountdownRef = useRef<HTMLDivElement>(null);
+  const hoverTooltipRef = useRef<HTMLDivElement>(null);
+  const hoverLabelRef = useRef<HTMLSpanElement>(null);
+  const hoverOpenRef = useRef<HTMLSpanElement>(null);
+  const hoverHighRef = useRef<HTMLSpanElement>(null);
+  const hoverLowRef = useRef<HTMLSpanElement>(null);
+  const hoverCloseRef = useRef<HTMLSpanElement>(null);
 
-  const setChartCandle = useMarketStore((s) => s.setChartCandle);
-  const chartCandleEvent = useMarketStore((s) => s.chartCandle);
-  const chartRefreshEvent = useMarketStore((s) => s.chartRefresh);
-  const chartRefreshSeq = useMarketStore((s) => s.chartRefreshSeq);
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
+
   const theme = useThemeStore((s) => s.theme);
   const resetChartLive = useMarketStore((s) => s.resetChartLive);
-  const niftyPrice = useMarketStore((s) => s.niftyPrice);
-  const cePremium = useMarketStore((s) => s.cePremium);
-  const pePremium = useMarketStore((s) => s.pePremium);
-  const ceInstrumentKey = useMarketStore((s) => s.ceInstrumentKey);
-  const peInstrumentKey = useMarketStore((s) => s.peInstrumentKey);
-  const ceSymbol = useMarketStore((s) => s.ceSymbol);
-  const peSymbol = useMarketStore((s) => s.peSymbol);
-  const optionLtps = useMarketStore((s) => s.optionLtps);
-  useMarketStore((s) => s.ltpTickSeq);
+
+  const updateHoverOhlc = useCallback((hover: HoverOhlc | null) => {
+    const tooltip = hoverTooltipRef.current;
+    if (!tooltip) return;
+    if (!hover) {
+      tooltip.style.display = "none";
+      return;
+    }
+    tooltip.style.display = "block";
+    if (hoverLabelRef.current) {
+      hoverLabelRef.current.textContent = hover.label;
+      hoverLabelRef.current.style.display = hover.label ? "" : "none";
+    }
+    hoverOpenRef.current!.textContent = hover.open.toLocaleString("en-IN");
+    hoverHighRef.current!.textContent = hover.high.toLocaleString("en-IN");
+    hoverLowRef.current!.textContent = hover.low.toLocaleString("en-IN");
+    hoverCloseRef.current!.textContent = hover.close.toLocaleString("en-IN");
+  }, []);
 
   const resizeChart = useCallback(() => {
     if (!chartRef.current || !chartContainerRef.current) return;
@@ -271,8 +321,21 @@ export function ChartPage() {
       const { bars, liveBar } = buildSeriesData(historical, live, histLastTime);
       if (bars.length === 0) return false;
 
+      // Preserve user zoom/pan across soft reloads (setData can reset the time scale).
+      let savedRange: { from: number; to: number } | null = null;
+      if (!focusTodayOnPaintRef.current && chartRef.current) {
+        try {
+          const range = chartRef.current.timeScale().getVisibleLogicalRange();
+          if (range) savedRange = { from: range.from, to: range.to };
+        } catch {
+          // ignore
+        }
+      }
+
+      const normalized = normalizeBars(bars);
+
       try {
-        seriesRef.current.setData(bars);
+        seriesRef.current.setData(normalized);
         if (liveBar) {
           seriesRef.current.update(liveBar);
         }
@@ -305,13 +368,15 @@ export function ChartPage() {
 
       if (chartRef.current) {
         if (focusTodayOnPaintRef.current) {
-          focusTodaySession(
-            chartRef.current,
-            boundary,
-            bars.length,
-            liveBar !== null
-          );
+          // Show full history (previous session + today); zoom-to-today hid past bars.
+          chartRef.current.timeScale().fitContent();
           focusTodayOnPaintRef.current = false;
+        } else if (savedRange) {
+          try {
+            chartRef.current.timeScale().setVisibleLogicalRange(savedRange);
+          } catch {
+            // ignore
+          }
         }
       }
       return true;
@@ -329,28 +394,33 @@ export function ChartPage() {
         method: "POST",
       });
 
-      const [histRes, liveRes] = await Promise.all([
-        fetch(`/api/v1/market/candles?symbol=NIFTY&timeframe=${timeframe}`),
-        fetch(`/api/v1/market/candles/live?symbol=NIFTY&timeframe=${timeframe}`),
-      ]);
-      if (!histRes.ok || !liveRes.ok) throw new Error("Failed to load chart");
+      const chartRes = await fetch(
+        `/api/v1/market/chart?symbol=NIFTY&timeframe=${timeframe}`
+      );
+      if (!chartRes.ok) throw new Error("Failed to load chart");
 
-      const historical = (await histRes.json()) as HistoricalResponse;
-      const livePayload = (await liveRes.json()) as LiveResponse;
-      if (historical.candles.length === 0 && !livePayload.candle) {
+      const chartPayload = (await chartRes.json()) as {
+        timeframe: string;
+        source: string;
+        boundary_index: number;
+        historical_last_time: number;
+        historical: { candles: CandleRow[] };
+        live: { candle: CandleRow | null };
+      };
+
+      const historical = chartPayload.historical.candles;
+      const liveCandle = chartPayload.live.candle;
+      if (historical.length === 0 && !liveCandle) {
         throw new Error("No candle data");
       }
 
       const json: ChartLoadResponse = {
-        timeframe: historical.timeframe,
-        market_open: historical.market_open,
-        source: historical.source,
-        paper_trading: historical.paper_trading,
-        sessions: historical.sessions,
-        boundary_index: historical.boundary_index,
-        historical_last_time: historical.historical_last_time,
-        historical: { candles: historical.candles },
-        live: { candle: livePayload.candle },
+        timeframe: chartPayload.timeframe,
+        source: chartPayload.source,
+        boundary_index: chartPayload.boundary_index,
+        historical_last_time: chartPayload.historical_last_time,
+        historical: { candles: historical },
+        live: { candle: liveCandle },
       };
 
       resetChartLive();
@@ -377,6 +447,7 @@ export function ChartPage() {
     if (!data || !chartReady || !seriesRef.current) return;
     if (paintChart(data)) {
       hasPaintedRef.current = true;
+      setPaintEpoch((n) => n + 1);
     }
   }, [data, chartReady, paintChart]);
 
@@ -434,6 +505,9 @@ export function ChartPage() {
       borderDownColor: "#ef4444",
       wickUpColor: CANDLE_UP_COLOR,
       wickDownColor: "#ef4444",
+      // Custom HTML badge (price + countdown) replaces the built-in last-value popup.
+      lastValueVisible: false,
+      priceLineVisible: true,
     });
 
     chartRef.current = chart;
@@ -471,17 +545,17 @@ export function ChartPage() {
 
     const onCrosshairMove = (param: MouseEventParams) => {
       if (param.point === undefined || param.time === undefined) {
-        setHoverOhlc(null);
+        updateHoverOhlc(null);
         return;
       }
       const bar = param.seriesData.get(series);
       if (!bar || typeof bar !== "object" || !("open" in bar)) {
-        setHoverOhlc(null);
+        updateHoverOhlc(null);
         return;
       }
       const candle = bar as CandlestickData;
       const tick = resolveLabel(param.time as number, tickIndexRef.current);
-      setHoverOhlc({
+      updateHoverOhlc({
         open: candle.open,
         high: candle.high,
         low: candle.low,
@@ -492,7 +566,7 @@ export function ChartPage() {
 
     chart.subscribeCrosshairMove(onCrosshairMove);
     return () => chart.unsubscribeCrosshairMove(onCrosshairMove);
-  }, [chartReady]);
+  }, [chartReady, updateHoverOhlc]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -518,74 +592,112 @@ export function ChartPage() {
 
   const applyLiveTick = useCallback(
     (update: ChartCandleUpdate) => {
-      if (!seriesRef.current || !hasPaintedRef.current || loading) return;
-      if (update.timeframe !== timeframe) return;
+      if (!seriesRef.current || !hasPaintedRef.current || loadingRef.current) return;
+      if (update.timeframe !== timeframeRef.current) return;
 
       const c = update.candle;
-      const histLast = c.historical_last_time ?? historicalLastTimeRef.current;
+      const histLast =
+        c.historical_last_time ?? historicalLastTimeRef.current;
       const chartTime = (c.chart_time ?? c.time) as number | undefined;
-      const isLiveTick =
-        chartTime !== undefined &&
-        c.open !== undefined &&
-        c.high !== undefined &&
-        c.low !== undefined;
+      if (chartTime === undefined || c.close === undefined) return;
+
+      const liveTime = liveBarRef.current
+        ? (liveBarRef.current.time as number)
+        : null;
+
       const isNewBucket =
         Boolean(c.is_new) ||
         (c.timestamp !== undefined &&
           liveTimestampRef.current !== null &&
-          c.timestamp !== liveTimestampRef.current);
+          c.timestamp !== liveTimestampRef.current) ||
+        (liveTime !== null && chartTime > liveTime);
 
-      let bar: CandlestickData;
+      const hasFullOhlc =
+        c.open !== undefined && c.high !== undefined && c.low !== undefined;
 
-      if (isLiveTick && liveBarRef.current && !isNewBucket) {
-        bar = {
-          time: liveBarRef.current.time,
-          open: c.open!,
-          high: c.high!,
-          low: c.low!,
-          close: c.close,
-        };
-      } else {
-        if (!chartTime || chartTime <= histLast) return;
-
-        bar = {
-          time: chartTime as UTCTimestamp,
-          open: c.open ?? c.close,
-          high: c.high ?? c.close,
-          low: c.low ?? c.close,
-          close: c.close,
-        };
-
-        if (isNewBucket && liveBarRef.current) {
-          historicalLastTimeRef.current = liveBarRef.current.time as number;
+      // Same forming bucket — update OHLC in place (prefer broker OHLC when present).
+      if (liveTime !== null && !isNewBucket && chartTime <= liveTime) {
+        const prev = liveBarRef.current!;
+        const close = c.close;
+        const bar: CandlestickData = hasFullOhlc
+          ? {
+              time: prev.time,
+              open: c.open!,
+              high: c.high!,
+              low: c.low!,
+              close,
+            }
+          : {
+              time: prev.time,
+              open: prev.open,
+              high: Math.max(prev.high, c.high ?? close, close),
+              low: Math.min(prev.low, c.low ?? close, close),
+              close,
+            };
+        if (c.timestamp) liveTimestampRef.current = c.timestamp;
+        try {
+          seriesRef.current.update(bar);
+          liveBarRef.current = bar;
+        } catch (e) {
+          console.error("Chart tick update failed", e);
         }
-
-        if (c.display_time && c.display_date) {
-          tickIndexRef.current = [
-            ...tickIndexRef.current,
-            {
-              time: chartTime,
-              label: { time: c.display_time, date: c.display_date },
-            },
-          ].sort((a, b) => a.time - b.time);
-          if (chartRef.current) applyTimeFormatters(chartRef.current);
-        }
-      }
-
-      if (c.timestamp) {
-        liveTimestampRef.current = c.timestamp;
-      }
-
-      liveBarRef.current = bar;
-      try {
-        seriesRef.current.update(bar);
-      } catch (e) {
-        console.error("Chart tick update failed", e);
         return;
       }
 
+      // New bucket — seal the previous live bar into historical before advancing.
+      if (isNewBucket && liveBarRef.current) {
+        historicalLastTimeRef.current = Math.max(
+          historicalLastTimeRef.current,
+          liveBarRef.current.time as number
+        );
+      }
+
+      const closedLast = Math.max(historicalLastTimeRef.current, histLast);
+      if (chartTime <= closedLast) return;
+
+      const open = c.open ?? c.close;
+      const high = c.high ?? c.close;
+      const low = c.low ?? c.close;
+      const bar: CandlestickData = {
+        time: chartTime as UTCTimestamp,
+        open,
+        high,
+        low,
+        close: c.close,
+      };
+      if (c.display_time && c.display_date) {
+        tickIndexRef.current = [
+          ...tickIndexRef.current,
+          {
+            time: chartTime,
+            label: { time: c.display_time, date: c.display_date },
+          },
+        ].sort((a, b) => a.time - b.time);
+        if (chartRef.current) applyTimeFormatters(chartRef.current);
+      }
+      if (c.timestamp) liveTimestampRef.current = c.timestamp;
+
+      try {
+        seriesRef.current.update(bar);
+        liveBarRef.current = bar;
+      } catch {
+        if (!liveBarRef.current) return;
+        try {
+          const fallback: CandlestickData = {
+            time: liveBarRef.current.time,
+            open: liveBarRef.current.open,
+            high: Math.max(liveBarRef.current.high, high, c.close),
+            low: Math.min(liveBarRef.current.low, low, c.close),
+            close: c.close,
+          };
+          seriesRef.current.update(fallback);
+          liveBarRef.current = fallback;
+        } catch (e) {
+          console.error("Chart tick update failed", e);
+        }
+      }
     },
-    [loading, timeframe, applyTimeFormatters]
+    [applyTimeFormatters]
   );
 
   useEffect(() => {
@@ -593,12 +705,213 @@ export function ChartPage() {
     return () => setChartTickListener(null);
   }, [applyLiveTick]);
 
+  // If chart_tick stalls but nifty_tick still flows, keep the forming candle close alive.
+  // Subscribe outside React render so LTP ticks don't remount the timeframe <select>.
   useEffect(() => {
-    if (!chartRefreshEvent || !seriesRef.current || chartRefreshSeq === 0) return;
-    if (!hasPaintedRef.current || loading || chartRefreshEvent.timeframe !== timeframe) return;
+    if (!chartReady) return;
 
-    for (const c of chartRefreshEvent.historical.candles) {
-      if (!c.time) continue;
+    return useMarketStore.subscribe((s, prev) => {
+      if (!hasPaintedRef.current || !seriesRef.current) return;
+      const niftyPrice = s.niftyPrice;
+      if (!(niftyPrice > 0)) return;
+      if (prev && Math.abs(prev.niftyPrice - niftyPrice) < 0.05) return;
+
+      // Bootstrap forming bar when live candle API missed but LTP is flowing.
+      if (!liveBarRef.current) {
+        const closedLast = historicalLastTimeRef.current;
+        if (closedLast <= 0) return;
+        const slotTime = (closedLast + TF_MINUTES[timeframe] * 60) as UTCTimestamp;
+        const bar: CandlestickData = {
+          time: slotTime,
+          open: niftyPrice,
+          high: niftyPrice,
+          low: niftyPrice,
+          close: niftyPrice,
+        };
+        try {
+          seriesRef.current.update(bar);
+          liveBarRef.current = bar;
+        } catch {
+          // ignore — wait for chart_tick with a proper bucket
+        }
+        return;
+      }
+
+      const bar = liveBarRef.current;
+      if (Math.abs(bar.close - niftyPrice) < 0.05) return;
+
+      const next: CandlestickData = {
+        time: bar.time,
+        open: bar.open,
+        high: Math.max(bar.high, niftyPrice),
+        low: Math.min(bar.low, niftyPrice),
+        close: niftyPrice,
+      };
+      try {
+        seriesRef.current.update(next);
+        liveBarRef.current = next;
+      } catch {
+        // ignore — lightweight-charts may reject during paint races
+      }
+    });
+  }, [chartReady, timeframe]);
+
+  // Combined live price + candle-close countdown on the right (replaces last-value popup).
+  // Updates DOM directly — setState here would re-render ChartPage every 250ms and
+  // close the native timeframe <select> while the user is choosing.
+  useEffect(() => {
+    const hideBadge = () => {
+      const el = liveBadgeRef.current;
+      if (el) el.style.display = "none";
+    };
+
+    if (!chartReady) {
+      hideBadge();
+      return;
+    }
+
+    const tick = () => {
+      const badge = liveBadgeRef.current;
+      const inner = liveBadgeInnerRef.current;
+      const priceEl = liveBadgePriceRef.current;
+      const countEl = liveBadgeCountdownRef.current;
+      if (!badge || !inner || !priceEl || !countEl) return;
+
+      if (!hasPaintedRef.current || !liveBarRef.current) {
+        badge.style.display = "none";
+        return;
+      }
+
+      const bar = liveBarRef.current;
+      const ms = msUntilCandleClose(timeframe, liveTimestampRef.current);
+      const countdown = formatCountdown(ms);
+
+      const series = seriesRef.current;
+      if (!series || !Number.isFinite(bar.close)) {
+        badge.style.display = "none";
+        return;
+      }
+
+      const isUp = bar.close >= bar.open;
+      const color = isUp ? LIVE_LABEL_UP : LIVE_LABEL_DOWN;
+      try {
+        series.applyOptions({ priceLineColor: color });
+        const y = series.priceToCoordinate(bar.close);
+        if (y == null) {
+          badge.style.display = "none";
+          return;
+        }
+        badge.style.display = "block";
+        badge.style.top = `${y}px`;
+        inner.style.backgroundColor = color;
+        priceEl.textContent = formatNumber(bar.close);
+        countEl.textContent = countdown;
+      } catch {
+        badge.style.display = "none";
+      }
+    };
+
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => {
+      window.clearInterval(id);
+      hideBadge();
+    };
+  }, [chartReady, timeframe]);
+
+  useEffect(() => {
+    const applyChartRefresh = (chartRefreshEvent: ChartRefreshUpdate) => {
+      if (!seriesRef.current) return;
+      if (
+        !hasPaintedRef.current ||
+        loadingRef.current ||
+        chartRefreshEvent.timeframe !== timeframeRef.current
+      ) {
+        return;
+      }
+
+      for (const c of chartRefreshEvent.historical.candles) {
+        if (!c.time) continue;
+        const bar: CandlestickData = {
+          time: c.time as UTCTimestamp,
+          open: c.open ?? c.close,
+          high: c.high ?? c.close,
+          low: c.low ?? c.close,
+          close: c.close,
+        };
+        try {
+          seriesRef.current.update(bar);
+        } catch (e) {
+          console.error("Chart refresh update failed", e);
+        }
+        if (c.display_time && c.display_date) {
+          const idx = tickIndexRef.current.findIndex((t) => t.time === c.time);
+          const entry = {
+            time: c.time,
+            label: { time: c.display_time, date: c.display_date },
+          };
+          if (idx >= 0) {
+            tickIndexRef.current[idx] = entry;
+          } else {
+            tickIndexRef.current.push(entry);
+          }
+        }
+      }
+      tickIndexRef.current.sort((a, b) => a.time - b.time);
+      historicalLastTimeRef.current = chartRefreshEvent.historical_last_time;
+
+      const live = chartRefreshEvent.live?.candle;
+      if (live) {
+        const liveTime = (live.chart_time ?? live.time) as number | undefined;
+        if (
+          liveTime !== undefined &&
+          liveTime > chartRefreshEvent.historical_last_time &&
+          live.open !== undefined &&
+          live.high !== undefined &&
+          live.low !== undefined
+        ) {
+          const liveBar: CandlestickData = {
+            time: liveTime as UTCTimestamp,
+            open: live.open,
+            high: live.high,
+            low: live.low,
+            close: live.close,
+          };
+          try {
+            seriesRef.current.update(liveBar);
+            liveBarRef.current = liveBar;
+            if (live.timestamp) liveTimestampRef.current = live.timestamp;
+            if (live.display_time && live.display_date) {
+              const idx = tickIndexRef.current.findIndex((t) => t.time === liveTime);
+              const entry = {
+                time: liveTime,
+                label: { time: live.display_time, date: live.display_date },
+              };
+              if (idx >= 0) tickIndexRef.current[idx] = entry;
+              else tickIndexRef.current.push(entry);
+              tickIndexRef.current.sort((a, b) => a.time - b.time);
+            }
+          } catch (e) {
+            console.error("Chart refresh live update failed", e);
+          }
+        }
+      }
+
+      if (chartRef.current) applyTimeFormatters(chartRef.current);
+    };
+
+    const applyChartCandle = (chartCandleEvent: ChartCandleUpdate) => {
+      if (!seriesRef.current) return;
+      if (
+        !hasPaintedRef.current ||
+        loadingRef.current ||
+        chartCandleEvent.timeframe !== timeframeRef.current
+      ) {
+        return;
+      }
+
+      const c = chartCandleEvent.candle;
+      if (c.time === undefined) return;
       const bar: CandlestickData = {
         time: c.time as UTCTimestamp,
         open: c.open ?? c.close,
@@ -606,143 +919,74 @@ export function ChartPage() {
         low: c.low ?? c.close,
         close: c.close,
       };
+
+      const completedTime = c.time as number;
+      historicalLastTimeRef.current = Math.max(
+        historicalLastTimeRef.current,
+        completedTime
+      );
+
+      const liveTime = liveBarRef.current
+        ? (liveBarRef.current.time as number)
+        : null;
+      if (liveTime === null || liveTime <= completedTime) {
+        liveBarRef.current = null;
+        liveTimestampRef.current = null;
+      }
+
       try {
         seriesRef.current.update(bar);
       } catch (e) {
-        console.error("Chart refresh update failed", e);
+        console.error("Chart candle update failed", e);
+        return;
       }
-      if (c.display_time && c.display_date) {
-        const idx = tickIndexRef.current.findIndex((t) => t.time === c.time);
-        const entry = {
-          time: c.time,
-          label: { time: c.display_time, date: c.display_date },
-        };
-        if (idx >= 0) {
-          tickIndexRef.current[idx] = entry;
-        } else {
-          tickIndexRef.current.push(entry);
-        }
+
+      const displayTime = c.display_time;
+      const displayDate = c.display_date;
+      if (displayTime && displayDate && c.time !== undefined) {
+        const barTime = c.time;
+        tickIndexRef.current = tickIndexRef.current
+          .map((t) =>
+            t.time === barTime
+              ? { time: barTime, label: { time: displayTime, date: displayDate } }
+              : t
+          )
+          .sort((a, b) => a.time - b.time);
       }
-    }
-    tickIndexRef.current.sort((a, b) => a.time - b.time);
-    historicalLastTimeRef.current = chartRefreshEvent.historical_last_time;
-    if (chartRef.current) applyTimeFormatters(chartRef.current);
-  }, [chartRefreshEvent, chartRefreshSeq, loading, timeframe, applyTimeFormatters]);
-
-  useEffect(() => {
-    if (!chartCandleEvent || !seriesRef.current) return;
-    if (!hasPaintedRef.current || loading || chartCandleEvent.timeframe !== timeframe) return;
-
-    const c = chartCandleEvent.candle;
-    if (c.time === undefined) return;
-    const bar: CandlestickData = {
-      time: c.time as UTCTimestamp,
-      open: c.open ?? c.close,
-      high: c.high ?? c.close,
-      low: c.low ?? c.close,
-      close: c.close,
+      if (chartRef.current) applyTimeFormatters(chartRef.current);
     };
 
-    historicalLastTimeRef.current =
-      c.historical_last_time ?? (c.time as number);
-    liveBarRef.current = null;
-    liveTimestampRef.current = null;
-    try {
-      seriesRef.current.update(bar);
-    } catch (e) {
-      console.error("Chart candle update failed", e);
-      return;
-    }
+    return useMarketStore.subscribe((state, prev) => {
+      if (state.chartRefreshSeq !== prev.chartRefreshSeq && state.chartRefresh) {
+        applyChartRefresh(state.chartRefresh);
+      }
+      if (state.chartCandle !== prev.chartCandle && state.chartCandle) {
+        applyChartCandle(state.chartCandle);
+        useMarketStore.getState().setChartCandle(null);
+      }
+    });
+  }, [applyTimeFormatters]);
 
-    const displayTime = c.display_time;
-    const displayDate = c.display_date;
-    if (displayTime && displayDate && c.time !== undefined) {
-      const barTime = c.time;
-      tickIndexRef.current = tickIndexRef.current
-        .map((t) =>
-          t.time === barTime
-            ? { time: barTime, label: { time: displayTime, date: displayDate } }
-            : t
-        )
-        .sort((a, b) => a.time - b.time);
-    }
-    if (chartRef.current) applyTimeFormatters(chartRef.current);
-
-    setChartCandle(null);
-  }, [chartCandleEvent, loading, timeframe, setChartCandle, applyTimeFormatters]);
+  const handleTimeframeChange = useCallback((tf: ChartTimeframe) => {
+    setTimeframe(tf);
+    storeTimeframe(tf);
+  }, []);
 
   const historical = data?.historical.candles ?? [];
   const liveCandle = data?.live.candle ?? null;
   const hasCandles = historical.length > 0 || liveCandle !== null;
 
-  const ceLtp =
-    lookupOptionLtp(ceInstrumentKey ?? "", optionLtps) ?? cePremium ?? null;
-  const peLtp =
-    lookupOptionLtp(peInstrumentKey ?? "", optionLtps) ?? pePremium ?? null;
-
   return (
     <div className={isFullscreen ? "bg-background min-h-screen" : "p-6 space-y-4"}>
       <Card className={isFullscreen ? "border-0 rounded-none bg-background h-screen flex flex-col" : ""}>
-        <div
-          className={`flex items-center justify-between gap-3 shrink-0 border-b border-border ${
-            isFullscreen ? "px-3 py-2" : "px-4 py-2"
-          }`}
-        >
-          <div className="flex items-center gap-2 flex-wrap min-w-0">
-            <span className="font-semibold text-sm text-foreground">
-              NIFTY {niftyPrice > 0 ? formatNumber(niftyPrice) : ""}
-            </span>
-            <span className="text-xs text-green-500 font-medium min-w-0 max-w-[40%]">
-              <SymbolLtp
-                symbol={ceSymbol ?? "CE"}
-                ltp={ceLtp}
-                symbolClassName="text-green-500"
-                ltpClassName="text-green-500"
-              />
-            </span>
-            <span className="text-xs text-red-400 font-medium min-w-0 max-w-[40%]">
-              <SymbolLtp
-                symbol={peSymbol ?? "PE"}
-                ltp={peLtp}
-                symbolClassName="text-red-400"
-                ltpClassName="text-red-400"
-              />
-            </span>
-            <select
-              value={timeframe}
-              disabled={loading}
-              onChange={(e) => {
-                const tf = e.target.value as ChartTimeframe;
-                setTimeframe(tf);
-                storeTimeframe(tf);
-              }}
-              className="h-8 rounded-md border border-border bg-background px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              aria-label="Chart timeframe"
-            >
-              {CHART_TIMEFRAMES.map((tf) => (
-                <option key={tf} value={tf}>
-                  {tf}
-                </option>
-              ))}
-            </select>
-            {data?.source === "mock" && (
-              <Link to="/login">
-                <Badge variant="warning" className="cursor-pointer hover:opacity-90">
-                  No token — connect Upstox
-                </Badge>
-              </Link>
-            )}
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="shrink-0"
-            onClick={toggleFullscreen}
-            title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-          >
-            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-          </Button>
-        </div>
+        <ChartToolbar
+          timeframe={timeframe}
+          onTimeframeChange={handleTimeframeChange}
+          selectDisabled={loading}
+          showMockBadge={data?.source === "mock"}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+        />
 
         <CardContent className={`p-0 flex flex-col flex-1 min-h-0 ${isFullscreen ? "h-full" : ""}`}>
           <div
@@ -767,27 +1011,50 @@ export function ChartPage() {
                   <span className="text-muted-foreground text-sm">No candle data</span>
                 </div>
               )}
-              {hoverOhlc && (
-                <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-                  <div className="rounded-md border border-border bg-card/95 backdrop-blur-sm px-3 py-1.5 text-xs font-mono shadow-sm flex items-center gap-3 flex-wrap justify-center">
-                    {hoverOhlc.label && (
-                      <span className="text-muted-foreground font-sans">{hoverOhlc.label}</span>
-                    )}
-                    <span>
-                      O <span className="text-foreground">{hoverOhlc.open.toLocaleString("en-IN")}</span>
-                    </span>
-                    <span>
-                      H <span className="text-foreground">{hoverOhlc.high.toLocaleString("en-IN")}</span>
-                    </span>
-                    <span>
-                      L <span className="text-foreground">{hoverOhlc.low.toLocaleString("en-IN")}</span>
-                    </span>
-                    <span>
-                      C <span className="text-foreground">{hoverOhlc.close.toLocaleString("en-IN")}</span>
-                    </span>
-                  </div>
+              <div
+                ref={hoverTooltipRef}
+                className="absolute top-2 left-1/2 -translate-x-1/2 z-20 pointer-events-none"
+                style={{ display: "none" }}
+              >
+                <div className="rounded-md border border-border bg-card/95 backdrop-blur-sm px-3 py-1.5 text-xs font-mono shadow-sm flex items-center gap-3 flex-wrap justify-center">
+                  <span
+                    ref={hoverLabelRef}
+                    className="text-muted-foreground font-sans"
+                  />
+                  <span>
+                    O <span ref={hoverOpenRef} className="text-foreground" />
+                  </span>
+                  <span>
+                    H <span ref={hoverHighRef} className="text-foreground" />
+                  </span>
+                  <span>
+                    L <span ref={hoverLowRef} className="text-foreground" />
+                  </span>
+                  <span>
+                    C <span ref={hoverCloseRef} className="text-foreground" />
+                  </span>
                 </div>
-              )}
+              </div>
+              <div
+                ref={liveBadgeRef}
+                className="absolute z-20 pointer-events-none -translate-y-1/2"
+                style={{ display: "none", right: 1 }}
+                title="Live price · time until candle close"
+              >
+                <div
+                  ref={liveBadgeInnerRef}
+                  className="min-w-[4.75rem] overflow-hidden rounded-md text-white shadow-[0_1px_3px_rgba(0,0,0,0.45),0_0_0_1px_rgba(0,0,0,0.25)]"
+                >
+                  <div
+                    ref={liveBadgePriceRef}
+                    className="px-2 pt-1.5 pb-1 text-center text-[12px] font-mono font-bold tabular-nums leading-none tracking-tight"
+                  />
+                  <div
+                    ref={liveBadgeCountdownRef}
+                    className="border-t border-white/40 bg-black/25 px-2 py-1 text-center text-[12px] font-mono font-bold tabular-nums leading-none tracking-wide"
+                  />
+                </div>
+              </div>
               <div
                 ref={chartContainerRef}
                 className="w-full h-full"
@@ -802,6 +1069,7 @@ export function ChartPage() {
                 chart={chartReady ? chartRef.current : null}
                 series={chartReady ? seriesRef.current : null}
                 chartReady={chartReady}
+                paintEpoch={paintEpoch}
               />
             </div>
           </div>
@@ -809,4 +1077,4 @@ export function ChartPage() {
       </Card>
     </div>
   );
-}
+});

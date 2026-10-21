@@ -5,7 +5,6 @@ from uuid import UUID
 
 from app.core.domain.entities.trade_signal import TradeSignal
 from app.core.domain.events import SignalTriggeredEvent
-from app.core.interfaces.filters import FilterContext
 from app.core.interfaces.notifications import AlertPayload, INotificationChannel
 from app.core.interfaces.repositories import INotificationRepository
 from app.services.filter_registry import FilterRegistry
@@ -82,25 +81,9 @@ class AlertEngine:
                 candle_count=3,
             )
 
-        filter_context = FilterContext(
-            direction=signal.direction,
-            nifty_candles=nifty_candles,
-            option_candles=option_candles,
-            nifty_setup=nifty_setup,
-            option_setup=option_setup,
-            nifty_value=signal.nifty_value,
-            nearest_support=signal.nearest_support,
-            nearest_resistance=signal.nearest_resistance,
-            filters_enabled=self._filters_enabled,
-        )
-
-        chain_result = await self._filter_registry.run_chain(filter_context)
-        if not chain_result.passed:
-            logger.info("Signal filtered out by plugin chain")
-            return False
-
-        adjusted_strength = float(signal.signal_strength) + chain_result.total_score_adjustment
-        adjusted_strength = max(0, min(100, adjusted_strength))
+        # Trade eligibility is intentionally limited to the two strategy
+        # confirmations: NIFTY breakout and related ITM option breakout.
+        adjusted_strength = float(signal.signal_strength)
 
         payload = AlertPayload(
             signal_id=signal.id,

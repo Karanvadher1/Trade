@@ -65,7 +65,27 @@ class NotificationStatus(StrEnum):
 
 
 class LevelType(StrEnum):
+    SUPPORT = "support"
+    RESISTANCE = "resistance"
+    # Legacy values kept for reading older rows / ML snapshots
     STRONG_SUPPORT = "strong_support"
     WEAK_SUPPORT = "weak_support"
     STRONG_RESISTANCE = "strong_resistance"
     WEAK_RESISTANCE = "weak_resistance"
+
+
+class LevelScope(StrEnum):
+    GLOBAL = "global"
+    LOCAL = "local"
+
+
+class SRBreakoutState(StrEnum):
+    NORMAL = "normal"
+    NEAR_RESISTANCE = "near_resistance"
+    WAITING_FOR_RESISTANCE_BREAKOUT = "waiting_for_resistance_breakout"
+    RESISTANCE_CROSSED = "resistance_crossed"
+    RESISTANCE_BREAKOUT_CONFIRMED = "resistance_breakout_confirmed"
+    NEAR_SUPPORT = "near_support"
+    WAITING_FOR_SUPPORT_BREAKDOWN = "waiting_for_support_breakdown"
+    SUPPORT_CROSSED = "support_crossed"
+    SUPPORT_BREAKDOWN_CONFIRMED = "support_breakdown_confirmed"

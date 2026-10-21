@@ -30,6 +30,26 @@ def stop_loss_points() -> float:
     return get_settings().default_stop_loss_points
 
 
+def sr_min_setup_sr_gap_points() -> float:
+    """Min NIFTY points between setup completion and opposing S/R."""
+    from app.services.app_settings import get_effective_settings
+
+    value = get_effective_settings().sr_min_setup_sr_gap_points
+    if value is not None:
+        return float(value)
+    return get_settings().sr_min_setup_sr_gap_points
+
+
+def sr_max_favorable_sr_gap_points() -> float:
+    """Max NIFTY points for CE-near-support / PE-near-resistance."""
+    from app.services.app_settings import get_effective_settings
+
+    value = get_effective_settings().sr_max_favorable_sr_gap_points
+    if value is not None:
+        return float(value)
+    return get_settings().sr_max_favorable_sr_gap_points
+
+
 def target_price_for_entry(entry: Decimal | float) -> float:
     return float(entry) + target_points()
 

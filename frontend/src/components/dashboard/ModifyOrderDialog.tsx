@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/api/client";
-import { refreshTradingDataAfterOrder, applyModifyOrderToCache } from "@/lib/refetchTradingData";
+import { refreshTradingDataAfterOrder, applyModifyOrderToCache } from "@/live";
 import {
   apiExecutionId,
   pendingOrderLabel,

@@ -337,3 +337,193 @@ class OptionResolverService:
                 lot_size=resolved_lot,
             ),
         )
+
+    async def _resolve_leg(
+        self,
+        *,
+        contracts: list[dict],
+        chain: list[dict],
+        expiry: str,
+        expiry_code: str,
+        strike: int,
+        option_type: str,
+        quote_cache: dict[str, Decimal],
+    ) -> SelectedOption | None:
+        leg = self._chain_row(chain, strike, option_type)
+        contract_row = self._contract_row(
+            contracts, expiry=expiry, strike=strike, option_type=option_type
+        )
+        key = instrument_key_from_contract(leg or contract_row or {})
+        ltp = self._ltp_from_chain_leg(leg)
+        if key:
+            norm = normalize_instrument_key(key)
+            if norm in quote_cache:
+                ltp = quote_cache[norm]
+        symbol = self._contract_symbol(
+            contracts,
+            expiry=expiry,
+            strike=strike,
+            option_type=option_type,
+            fallback=self._selector.build_option_symbol(
+                expiry_code, Decimal(strike), option_type
+            ),
+        )
+        lot_size = (
+            self._contract_lot_size(contracts, key)
+            if key
+            else self._settings.default_nifty_lot_size
+        )
+        if not key:
+            return None
+        return SelectedOption(
+            instrument_key=key,
+            option_symbol=symbol,
+            option_type=option_type,
+            strike_price=Decimal(strike),
+            premium=ltp or Decimal("0"),
+            lot_size=lot_size,
+        )
+
+    async def resolve_option_chain_grid(
+        self,
+        nifty_spot: Decimal,
+        *,
+        depth: int = 4,
+    ) -> dict:
+        """ITM/OTM CE+PE rows around spot for dashboard option chain."""
+        depth = max(1, min(int(depth), 8))
+        underlying = self._settings.nifty_instrument_key
+        contracts = await self._market_data.get_option_contracts(underlying)
+        expiry = self._nearest_expiry(contracts)
+        if not expiry:
+            logger.warning(
+                "Option chain fallback — no contracts/expiry for %s (contracts=%s)",
+                underlying,
+                len(contracts),
+            )
+            return self._fallback_chain_grid(nifty_spot, depth=depth)
+
+        chain = await self._market_data.get_option_chain(underlying, expiry)
+        expiry_code = self._expiry_code_from_date(expiry)
+
+        keys_to_quote: list[str] = []
+        strikes: list[tuple[int, int]] = []
+        for d in range(1, depth + 1):
+            strike_below = int(self._selector.select_ce(nifty_spot, d))
+            strike_above = int(self._selector.select_ce_otm(nifty_spot, d))
+            strikes.append((strike_below, strike_above))
+            for strike in (strike_below, strike_above):
+                for opt_type in ("CE", "PE"):
+                    leg = self._chain_row(chain, strike, opt_type)
+                    row = self._contract_row(
+                        contracts, expiry=expiry, strike=strike, option_type=opt_type
+                    )
+                    key = instrument_key_from_contract(leg or row or {})
+                    if key:
+                        keys_to_quote.append(key)
+
+        quote_cache: dict[str, Decimal] = {}
+        if keys_to_quote:
+            unique_keys = list(dict.fromkeys(keys_to_quote))
+            try:
+                quote_map = await self._market_data.get_quote(unique_keys)
+                for key in unique_keys:
+                    q = resolve_quote(quote_map, key)
+                    if q and q.ltp is not None:
+                        quote_cache[normalize_instrument_key(key)] = q.ltp
+            except Exception as exc:
+                logger.debug("Option chain quote batch skipped: %s", exc)
+
+        async def build_row(strike: int, ce_kind: str, pe_kind: str) -> dict:
+            ce = await self._resolve_leg(
+                contracts=contracts,
+                chain=chain,
+                expiry=expiry,
+                expiry_code=expiry_code,
+                strike=strike,
+                option_type="CE",
+                quote_cache=quote_cache,
+            )
+            pe = await self._resolve_leg(
+                contracts=contracts,
+                chain=chain,
+                expiry=expiry,
+                expiry_code=expiry_code,
+                strike=strike,
+                option_type="PE",
+                quote_cache=quote_cache,
+            )
+            return {
+                "strike": float(strike),
+                "ce": self._leg_dict(ce, ce_kind) if ce else None,
+                "pe": self._leg_dict(pe, pe_kind) if pe else None,
+            }
+
+        below_spot_rows: list[dict] = []
+        above_spot_rows: list[dict] = []
+        for strike_below, strike_above in strikes:
+            below_spot_rows.append(await build_row(strike_below, "itm", "otm"))
+            above_spot_rows.append(await build_row(strike_above, "otm", "itm"))
+
+        below_spot_rows.sort(key=lambda r: r["strike"])
+        above_spot_rows.sort(key=lambda r: r["strike"])
+
+        return {
+            "nifty_ltp": float(nifty_spot),
+            "depth": depth,
+            "expiry": expiry,
+            "below_spot": below_spot_rows,
+            "above_spot": above_spot_rows,
+        }
+
+    def _leg_dict(self, leg: SelectedOption, moneyness: str) -> dict:
+        return {
+            "instrument_key": leg.instrument_key,
+            "option_symbol": leg.option_symbol,
+            "option_type": leg.option_type,
+            "strike_price": float(leg.strike_price),
+            "premium": float(leg.premium),
+            "lot_size": leg.lot_size,
+            "moneyness": moneyness,
+        }
+
+    def _fallback_chain_grid(self, nifty_spot: Decimal, *, depth: int) -> dict:
+        below_spot_rows: list[dict] = []
+        above_spot_rows: list[dict] = []
+        for d in range(1, depth + 1):
+            strike_below = float(self._selector.select_ce(nifty_spot, d))
+            strike_above = float(self._selector.select_ce_otm(nifty_spot, d))
+            below_spot_rows.append(
+                {
+                    "strike": strike_below,
+                    "ce": self._empty_leg("CE", strike_below, "itm"),
+                    "pe": self._empty_leg("PE", strike_below, "otm"),
+                }
+            )
+            above_spot_rows.append(
+                {
+                    "strike": strike_above,
+                    "ce": self._empty_leg("CE", strike_above, "otm"),
+                    "pe": self._empty_leg("PE", strike_above, "itm"),
+                }
+            )
+        below_spot_rows.sort(key=lambda r: r["strike"])
+        above_spot_rows.sort(key=lambda r: r["strike"])
+        return {
+            "nifty_ltp": float(nifty_spot),
+            "depth": depth,
+            "expiry": None,
+            "below_spot": below_spot_rows,
+            "above_spot": above_spot_rows,
+        }
+
+    def _empty_leg(self, option_type: str, strike: float, moneyness: str) -> dict:
+        return {
+            "instrument_key": "",
+            "option_symbol": f"{option_type} {int(strike)}",
+            "option_type": option_type,
+            "strike_price": strike,
+            "premium": 0.0,
+            "lot_size": self._settings.default_nifty_lot_size,
+            "moneyness": moneyness,
+        }

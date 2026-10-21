@@ -21,7 +21,8 @@ async def get_ml_status():
 
     settings = get_settings()
     status = model_status()
-    status["gate_enabled"] = settings.ml_gate_enabled
+    # ML scoring remains available for analysis, but it is not a trade-entry gate.
+    status["gate_enabled"] = False
     status["gate_threshold"] = settings.ml_gate_threshold
     status["scoring_enabled"] = settings.ml_scoring_enabled
     return status

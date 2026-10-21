@@ -39,6 +39,20 @@ class OptionSelectorService:
         first_itm = base if spot_f < base else base + self._strike_interval
         return Decimal(str(first_itm + (depth - 1) * self._strike_interval))
 
+    def select_ce_otm(self, spot: Decimal, depth: int = 1) -> Decimal:
+        """Select OTM CE strike (above spot). Depth 1 = nearest strike above spot."""
+        spot_f = float(spot)
+        base = ceil(spot_f / self._strike_interval) * self._strike_interval
+        first_otm = base if spot_f < base else base + self._strike_interval
+        return Decimal(str(first_otm + (depth - 1) * self._strike_interval))
+
+    def select_pe_otm(self, spot: Decimal, depth: int = 1) -> Decimal:
+        """Select OTM PE strike (below spot). Depth 1 = nearest strike below spot."""
+        spot_f = float(spot)
+        base = floor(spot_f / self._strike_interval) * self._strike_interval
+        first_otm = base if spot_f > base else base - self._strike_interval
+        return Decimal(str(first_otm - (depth - 1) * self._strike_interval))
+
     def build_option_symbol(
         self, expiry: str, strike: Decimal, option_type: str
     ) -> str:

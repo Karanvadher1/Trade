@@ -1,4 +1,9 @@
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
 from app.services.order_status_sync import (
+    _calc_pnl,
     _position_fill_update,
     _sync_sandbox,
     apply_broker_order_details,
@@ -418,3 +423,234 @@ async def test_sync_sandbox_market_buy_fills_immediately():
     assert update["phase"] == PHASE_AWAITING_SELL
     assert update["entry_avg_price"] == 185.5
     assert "Market buy filled" in update["status_detail"]
+
+
+@pytest.mark.asyncio
+async def test_sync_sandbox_awaiting_sell_keeps_exit_status_when_placed():
+    execution = _FakeExecution(
+        "awaiting_sell",
+        order_id="MOCK-BUY-1",
+        order_type="MARKET_BUY",
+        price=87.8,
+        instrument_key="NSE_FO|12345",
+    )
+    meta = {
+        "phase": PHASE_AWAITING_SELL,
+        "buy_order_id": "MOCK-BUY-1",
+        "auto_exit_placed": True,
+        "target_sell_order_id": "LIMIT-MOCK-1",
+        "sl_sell_order_id": "SL-MOCK-1",
+        "exit_target_price": 90.0,
+        "exit_sl_price": 77.8,
+        "sandbox": True,
+    }
+    market_data = AsyncMock()
+    market_data.get_quote.return_value = {}
+
+    update = await _sync_sandbox(execution, meta, market_data, direction="CE")
+    assert update["phase"] == PHASE_AWAITING_SELL
+    assert update["sell_order_open"] is True
+    assert "Exits open" in update["status_detail"]
+    assert "Set target" not in update["status_detail"]
+
+
+@pytest.mark.asyncio
+async def test_sync_sandbox_sl_does_not_fill_without_ltp(monkeypatch):
+    """Paper SL must wait for real option LTP — never invent a fill."""
+    execution = _FakeExecution(
+        "sell_pending",
+        order_id="SL-MOCK-WAIT",
+        order_type="SL_SELL",
+        price=155.8,
+        instrument_key="NSE_FO|46991",
+    )
+    meta = {
+        "phase": PHASE_SELL_PENDING,
+        "leg": "sell",
+        "exit_role": "sl",
+        "price_type": "sl",
+        "trigger_price": 155.8,
+        "sandbox": True,
+        # Poisoned leftover from a wrong-instrument lookup — must be ignored for SL.
+        "current_ltp": 100.0,
+    }
+    market_data = AsyncMock()
+    market_data.get_quote.return_value = {}
+
+    async def _no_ltp(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(
+        "app.services.order_status_sync.fetch_option_ltp", _no_ltp
+    )
+
+    update = await _sync_sandbox(execution, meta, market_data, direction="CE")
+    assert update["status"] == "sell_pending"
+    assert "waiting for option LTP" in update["status_detail"]
+
+
+@pytest.mark.asyncio
+async def test_sync_sandbox_sl_fills_only_when_ltp_at_or_below_trigger(monkeypatch):
+    execution = _FakeExecution(
+        "sell_pending",
+        order_id="SL-MOCK-HIT",
+        order_type="SL_SELL",
+        price=155.8,
+        instrument_key="NSE_FO|46991",
+    )
+    meta = {
+        "phase": PHASE_SELL_PENDING,
+        "leg": "sell",
+        "exit_role": "sl",
+        "price_type": "sl",
+        "trigger_price": 155.8,
+        "sandbox": True,
+    }
+    market_data = AsyncMock()
+    order_service = MagicMock()
+    order_service.fill_paper_mock_order = MagicMock()
+
+    async def _ltp_above(*_a, **_k):
+        return 165.0
+
+    monkeypatch.setattr(
+        "app.services.order_status_sync.fetch_option_ltp", _ltp_above
+    )
+    pending = await _sync_sandbox(
+        execution, meta, market_data, direction="CE", order_service=order_service
+    )
+    assert pending["status"] == "sell_pending"
+    assert pending.get("sl_armed") is True
+    assert "SL armed" in pending["status_detail"]
+    order_service.fill_paper_mock_order.assert_not_called()
+    meta = {**meta, **pending}
+
+    async def _ltp_hit(*_a, **_k):
+        return 154.5
+
+    monkeypatch.setattr(
+        "app.services.order_status_sync.fetch_option_ltp", _ltp_hit
+    )
+    filled = await _sync_sandbox(
+        execution, meta, market_data, direction="CE", order_service=order_service
+    )
+    assert filled["status"] == "filled"
+    assert filled["target_avg_price"] == 154.5
+    order_service.fill_paper_mock_order.assert_called_once_with("SL-MOCK-HIT", 154.5)
+
+
+@pytest.mark.asyncio
+async def test_sync_sandbox_sl_does_not_fill_on_first_ltp_tick(monkeypatch):
+    """Even if LTP is already ≤ trigger, first observation only arms SL."""
+    execution = _FakeExecution(
+        "sell_pending",
+        order_id="SL-MOCK-ARM",
+        order_type="SL_SELL",
+        price=130.35,
+        instrument_key="NSE_FO|1",
+    )
+    meta = {
+        "phase": PHASE_SELL_PENDING,
+        "leg": "sell",
+        "exit_role": "sl",
+        "price_type": "sl",
+        "trigger_price": 130.35,
+        "entry_avg_price": 140.35,
+        "sandbox": True,
+        "sl_armed": False,
+    }
+    market_data = AsyncMock()
+    order_service = MagicMock()
+    order_service.fill_paper_mock_order = MagicMock()
+
+    async def _ltp_already_below(*_a, **_k):
+        return 129.0
+
+    monkeypatch.setattr(
+        "app.services.order_status_sync.fetch_option_ltp", _ltp_already_below
+    )
+    armed = await _sync_sandbox(
+        execution, meta, market_data, direction="CE", order_service=order_service
+    )
+    assert armed["status"] == "sell_pending"
+    assert armed.get("sl_armed") is True
+    order_service.fill_paper_mock_order.assert_not_called()
+
+    filled = await _sync_sandbox(
+        execution,
+        {**meta, **armed},
+        market_data,
+        direction="CE",
+        order_service=order_service,
+    )
+    assert filled["status"] == "filled"
+    assert filled["target_avg_price"] == 129.0
+    order_service.fill_paper_mock_order.assert_called_once_with("SL-MOCK-ARM", 129.0)
+
+
+@pytest.mark.asyncio
+async def test_sync_sandbox_sl_ignores_stale_wrong_current_ltp(monkeypatch):
+    """Regression: LTP ₹100 from another strike must not fire SL at ₹155.8."""
+    execution = _FakeExecution(
+        "sell_pending",
+        order_id="SL-MOCK-POISON",
+        order_type="SL_SELL",
+        price=155.8,
+        instrument_key="NSE_FO|46991",
+    )
+    meta = {
+        "phase": PHASE_SELL_PENDING,
+        "leg": "sell",
+        "exit_role": "sl",
+        "price_type": "sl",
+        "trigger_price": 155.8,
+        "entry_avg_price": 165.8,
+        "sandbox": True,
+        "current_ltp": 100.0,
+        "sl_armed": True,
+    }
+    market_data = AsyncMock()
+
+    async def _real_ltp(*_a, **_k):
+        return 164.0
+
+    monkeypatch.setattr(
+        "app.services.order_status_sync.fetch_option_ltp", _real_ltp
+    )
+    update = await _sync_sandbox(execution, meta, market_data, direction="CE")
+    assert update["status"] == "sell_pending"
+    assert update["current_ltp"] == 164.0
+
+
+def test_calc_pnl_loss_on_stop_loss_fill():
+    """Buy 123.05 / sell 113.05 / qty 65 must be a loss — never target-based profit."""
+    pnl = _calc_pnl(
+        status="filled",
+        entry=123.05,
+        quantity=65,
+        exit_price=113.05,
+    )
+    assert pnl == pytest.approx((113.05 - 123.05) * 65)
+
+
+def test_calc_pnl_without_exit_is_none():
+    """Planned target must not invent realized PnL before an exit fill."""
+    assert (
+        _calc_pnl(
+            status="filled",
+            entry=123.05,
+            quantity=65,
+            exit_price=None,
+        )
+        is None
+    )
+
+
+def test_calc_pnl_profit_on_target_fill():
+    pnl = _calc_pnl(
+        status="filled",
+        entry=123.05,
+        quantity=65,
+        exit_price=138.05,
+    )
+    assert pnl == pytest.approx((138.05 - 123.05) * 65)

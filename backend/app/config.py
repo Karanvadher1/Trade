@@ -77,6 +77,11 @@ class Settings(BaseSettings):
     default_auto_execute_trades: bool = True
     default_lots: int = 1
     default_nifty_lot_size: int = 65
+    # System-buy buffer after dual-confirm candle close (later of NIFTY + option
+    # confirmation closes). Also caps the single miss-retry.
+    auto_buy_retry_window_minutes: int = 3
+    # NIFTY must stay on the breakout side and within this many points of the break.
+    auto_buy_near_break_points: float = 50.0
     # Upstox product: D = NRML/delivery (carry forward), I = intraday MIS
     default_order_product: str = "D"
 
@@ -85,6 +90,9 @@ class Settings(BaseSettings):
     strike_interval: int = 50
     market_open_time: str = "09:15"
     market_close_time: str = "15:30"
+    # Option buys (auto + manual) are allowed only inside this window (IST).
+    trade_start_time: str = "09:30"
+    trade_end_time: str = "15:00"
     timezone: str = "Asia/Kolkata"
 
     sr_lookback_candles: int = 200
@@ -94,6 +102,48 @@ class Settings(BaseSettings):
     sr_recompute_every_bars: int = 3
     # Rolling in-memory candle window for strategy (avoids full DB reload each close).
     strategy_candle_buffer_size: int = 200
+
+    # Versioned S/R engine (mountain / swing structure) — global 30m only
+    sr_global_timeframe: str = "30m"
+    sr_swing_left_bars: int = 2
+    sr_swing_right_bars: int = 2
+    sr_swing_min_move_points: float = 15.0
+    sr_swing_min_candle_separation: int = 3
+    sr_cluster_tolerance_points: float = 25.0
+    # Breakout / breakdown gate for CE/PE entries
+    sr_breakout_warning_distance_points: float = 20.0
+    sr_minimum_warning_distance_points: float = 10.0
+    # Min gap from NIFTY setup completion to target-side S/R
+    # (CE: resistance above setup_high, PE: support below setup_low)
+    sr_min_setup_sr_gap_points: float = 40.0
+    # Max distance to setup-side S/R: CE near support, PE near resistance
+    sr_max_favorable_sr_gap_points: float = 40.0
+    sr_confirmation_timeframe: str = "5m"
+    sr_confirmation_duration_minutes: int = 5
+    sr_require_close_confirmation: bool = True
+    sr_gate_enabled: bool = True
+
+    # --- 15m live Support/Resistance (parallel to monthly 30m global) ---
+    sr15m_enabled: bool = True
+    sr15m_swing_left_bars: int = 3
+    sr15m_swing_right_bars: int = 3
+    sr15m_lookback_candles: int = 800
+    sr15m_atr_period: int = 14
+    sr15m_atr_tolerance_mult: float = 0.45
+    # If set (>0), overrides ATR-based cluster tolerance with fixed NIFTY points.
+    sr15m_fixed_tolerance_points: float | None = None
+    # Post-detection zone merge: merge_threshold = max(25, ATR(15m) * mult).
+    # Wider so overlapping / nearby noisy candidates collapse into one zone.
+    sr15m_atr_merge_mult: float = 0.85
+    # If set (>0), overrides ATR-based zone-merge threshold with fixed NIFTY points.
+    sr15m_fixed_merge_points: float | None = None
+    sr15m_min_touches: int = 2
+    sr15m_min_strength: float = 15.0
+    sr15m_breakout_buffer_atr_mult: float = 0.10
+    sr15m_breakout_buffer_points: float | None = None
+    sr15m_breakout_confirmation_candles: int = 1
+    sr15m_enable_flip: bool = True
+    sr15m_max_levels_per_side: int = 3
 
     scheduler_enabled: bool = True
     log_level: str = "INFO"
@@ -111,6 +161,21 @@ class Settings(BaseSettings):
     ml_scoring_enabled: bool = True
     ml_gate_enabled: bool = False  # when True, auto-buy can require score ≥ threshold
     ml_gate_threshold: float = 0.7
+
+    # --- Consolidation Scanner (isolated equity module) ---
+    consolidation_enabled: bool = True
+    consolidation_default_timeframe: str = "15m"
+    consolidation_lookback_candles: int = 40
+    consolidation_atr_period: int = 14
+    consolidation_minimum_score: float = 70.0
+    consolidation_min_support_touches: int = 2
+    consolidation_min_resistance_touches: int = 2
+    consolidation_min_duration_candles: int = 8
+    consolidation_scan_batch_size: int = 25
+    consolidation_candle_pause_ms: int = 350
+    consolidation_fundamentals_refresh_days: int = 90
+    consolidation_universe_sync_hour: int = 8
+    consolidation_scan_interval_minutes: int = 5
 
 
 def resolve_frontend_url(settings: Settings | None = None) -> str:

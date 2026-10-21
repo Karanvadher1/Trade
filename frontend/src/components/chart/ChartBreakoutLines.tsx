@@ -9,17 +9,17 @@ import {
 } from "lightweight-charts";
 import { api } from "@/api/client";
 import { CANDLE_UP_COLOR } from "@/lib/chartTheme";
+import { isConfirmedSetup } from "@/lib/tradeUtils";
 import { useMarketStore } from "@/stores/marketStore";
 import type { ChartSetupOverlay } from "@/types";
+
+/** How many breakout segments to draw — most recent by breakout time. */
+const MAX_CHART_BREAKOUT_LINES = 2;
 
 interface Props {
   timeframe: string;
   chart: IChartApi | null;
   chartReady: boolean;
-}
-
-function isConfirmedSetup(setup: ChartSetupOverlay): boolean {
-  return setup.status.toLowerCase() === "confirmed";
 }
 
 function setupLineColor(setup: ChartSetupOverlay): string {
@@ -30,6 +30,37 @@ function rangeLineColor(setup: ChartSetupOverlay): string {
   return setup.direction === "CE"
     ? "rgba(245, 158, 11, 0.45)"
     : "rgba(251, 146, 60, 0.45)";
+}
+
+function breakoutLevel(setup: ChartSetupOverlay): number {
+  return (
+    setup.breakout_price ??
+    (setup.direction === "CE" ? setup.setup_high : setup.setup_low)
+  );
+}
+
+function breakoutTimeMs(setup: ChartSetupOverlay): number {
+  const iso = setup.breakout_at ?? setup.confirmed_at ?? setup.detected_at;
+  if (!iso) return 0;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** Last N confirmed breakouts by time (most recent first). */
+function latestBreakoutsByTime(
+  setups: ChartSetupOverlay[],
+  limit = MAX_CHART_BREAKOUT_LINES
+): ChartSetupOverlay[] {
+  const confirmed = setups.filter(
+    (s) =>
+      s.symbol === "NIFTY" &&
+      isConfirmedSetup(s) &&
+      s.setup_start_time &&
+      s.setup_end_time
+  );
+  return [...confirmed]
+    .sort((a, b) => breakoutTimeMs(b) - breakoutTimeMs(a))
+    .slice(0, limit);
 }
 
 /** Draws breakout line segments only — isolated from trade/order APIs. */
@@ -100,10 +131,11 @@ export function ChartBreakoutLines({ timeframe, chart, chartReady }: Props) {
       clearSegmentLines();
       if (tradeTf !== timeframe) return;
 
-      for (const setup of setups) {
-        if (setup.timeframe !== timeframe || setup.symbol !== "NIFTY") continue;
-        if (!isConfirmedSetup(setup)) continue;
+      const toDraw = latestBreakoutsByTime(
+        setups.filter((s) => s.timeframe === timeframe)
+      );
 
+      for (const setup of toDraw) {
         const start = setup.setup_start_time;
         const end = setup.setup_end_time;
         if (!start || !end) continue;
@@ -112,7 +144,7 @@ export function ChartBreakoutLines({ timeframe, chart, chartReady }: Props) {
         addSegment(
           start,
           end,
-          setup.breakout_price,
+          breakoutLevel(setup),
           setupLineColor(setup),
           2,
           LineStyle.Solid

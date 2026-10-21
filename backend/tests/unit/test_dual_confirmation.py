@@ -9,7 +9,8 @@ import pytest
 
 from app.core.domain.entities.candle import Candle, OptionCandle
 from app.core.domain.entities.trade_setup import TradeSetup
-from app.core.domain.enums import AssetType, Direction, SetupStatus
+from app.core.domain.enums import AssetType, Direction, LevelScope, LevelType, SetupStatus
+from app.core.domain.value_objects.support_resistance import SupportResistanceLevel
 from app.services.option_selector import SelectedOption
 from app.services.strategy_engine import StrategyEngine
 
@@ -35,12 +36,28 @@ def make_candle(
     )
 
 
+def _level(price: str, *, support: bool) -> SupportResistanceLevel:
+    return SupportResistanceLevel(
+        symbol="NIFTY",
+        level_type=LevelType.SUPPORT if support else LevelType.RESISTANCE,
+        price=Decimal(price),
+        touch_count=2,
+        volume_score=Decimal("1"),
+        scope=LevelScope.GLOBAL,
+    )
+
+
 def _engine() -> StrategyEngine:
+    levels = [
+        _level("80", support=True),
+        _level("200", support=False),
+    ]
     sr = MagicMock()
-    sr.compute_levels = MagicMock(return_value=[])
+    sr.compute_levels = MagicMock(return_value=levels)
     sr.nearest_support = MagicMock(return_value=Decimal("80"))
-    sr.nearest_resistance = MagicMock(return_value=Decimal("120"))
-    return StrategyEngine(
+    sr.nearest_resistance = MagicMock(return_value=Decimal("200"))
+    sr._repository = None
+    engine = StrategyEngine(
         candle_repo=AsyncMock(),
         option_candle_repo=AsyncMock(),
         setup_repo=AsyncMock(),
@@ -49,6 +66,9 @@ def _engine() -> StrategyEngine:
         option_selector=MagicMock(),
         timeframe="3m",
     )
+    # CE: near support (~setup_low), opposing resistance far enough above setup_high
+    engine._sr_levels = list(levels)
+    return engine
 
 
 def _ce_option() -> SelectedOption:
@@ -99,6 +119,10 @@ class TestDualConfirmation:
         engine._signal_repo.has_open_position = AsyncMock(return_value=False)
         engine._signal_repo.has_buy_for_nifty_setup = AsyncMock(return_value=False)
         engine._signal_repo.has_buy_for_setup_pair = AsyncMock(return_value=False)
+        engine._signal_repo.has_buy_for_equivalent_nifty_setup = AsyncMock(
+            return_value=False
+        )
+        engine._signal_repo.has_buy_for_instrument_today = AsyncMock(return_value=False)
         engine._signal_repo.save = AsyncMock(side_effect=lambda s: s)
         engine._candle_repo.save_candle = AsyncMock()
         engine._option_candle_repo.save_candle = AsyncMock()

@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import type { AlertPayload, ChartSetupOverlay, ChartSignalOverlay } from "@/types";
+import type { AlertPayload } from "@/types";
+import { normalizeInstrumentKey } from "@/lib/instrumentKey";
 
 export interface ChartCandlePayload {
   /** Chart axis slot (lightweight-charts time). */
@@ -50,14 +51,9 @@ interface MarketState {
   lastUpdate: string | null;
   activeAlert: AlertPayload | null;
   chartCandle: ChartCandleUpdate | null;
-  chartTick: ChartCandleUpdate | null;
   chartRefresh: ChartRefreshUpdate | null;
-  tradeSetup: ChartSetupOverlay | null;
-  tradeSignal: ChartSignalOverlay | null;
-  chartTickSeq: number;
-  chartRefreshSeq: number;
   tradeSetupSeq: number;
-  tradeSignalSeq: number;
+  chartRefreshSeq: number;
   ltpTickSeq: number;
   highlightedActionId: string | null;
   setNiftyPrice: (price: number, source?: "websocket" | "rest") => void;
@@ -75,31 +71,32 @@ interface MarketState {
     }
   ) => void;
   mergeOptionLtps: (ltps: Record<string, number>) => void;
+  /** One store write per NIFTY tick — single ``ltpTickSeq`` bump. */
+  applyNiftyTick: (patch: {
+    nifty?: number;
+    optionLtps?: Record<string, number>;
+    cePremium?: number | null;
+    pePremium?: number | null;
+    ceInstrumentKey?: string | null;
+    peInstrumentKey?: string | null;
+    ceStrike?: number | null;
+    peStrike?: number | null;
+    ceSymbol?: string | null;
+    peSymbol?: string | null;
+    source?: "websocket" | "rest";
+  }) => void;
   setActiveAlert: (alert: AlertPayload | null) => void;
   setHighlightedActionId: (id: string | null) => void;
   setChartCandle: (update: ChartCandleUpdate | null) => void;
-  setChartTick: (update: ChartCandleUpdate) => void;
   setChartRefresh: (update: ChartRefreshUpdate) => void;
-  setTradeSetup: (setup: ChartSetupOverlay) => void;
-  setTradeSignal: (signal: ChartSignalOverlay) => void;
+  /** Bump seq so chart overlays refetch. */
+  notifyTradeSetup: () => void;
   resetChartLive: () => void;
 }
 
 export type ChartTickListener = (update: ChartCandleUpdate) => void;
 
-export interface OptionTickUpdate {
-  direction: "CE" | "PE";
-  instrumentKey: string;
-  premium: number;
-  symbol?: string | null;
-  strike?: number | null;
-  source?: "websocket" | "rest";
-}
-
-export type OptionTickListener = (update: OptionTickUpdate) => void;
-
 let chartTickListener: ChartTickListener | null = null;
-let optionTickListener: OptionTickListener | null = null;
 
 /** Direct chart updates on every WS tick (bypasses React render batching). */
 export function setChartTickListener(listener: ChartTickListener | null) {
@@ -110,27 +107,14 @@ export function notifyChartTick(update: ChartCandleUpdate) {
   chartTickListener?.(update);
 }
 
-/** Direct CE/PE price updates on every WS option tick (bypasses React render batching). */
-export function setOptionTickListener(listener: OptionTickListener | null) {
-  optionTickListener = listener;
-}
-
-export function notifyOptionTick(update: OptionTickUpdate) {
-  optionTickListener?.(update);
-}
-
-function normInstrumentKey(key: string): string {
-  return key.replace(/:/g, "|").trim();
-}
-
 export function lookupOptionLtp(
   instrumentKey: string,
   optionLtps: Record<string, number>
 ): number | null {
-  const target = normInstrumentKey(instrumentKey);
+  const target = normalizeInstrumentKey(instrumentKey);
   if (optionLtps[target] != null) return optionLtps[target];
   for (const [key, ltp] of Object.entries(optionLtps)) {
-    if (normInstrumentKey(key) === target) return ltp;
+    if (normalizeInstrumentKey(key) === target) return ltp;
   }
   return null;
 }
@@ -150,68 +134,185 @@ export const useMarketStore = create<MarketState>((set) => ({
   lastUpdate: null,
   activeAlert: null,
   chartCandle: null,
-  chartTick: null,
   chartRefresh: null,
-  tradeSetup: null,
-  tradeSignal: null,
-  chartTickSeq: 0,
-  chartRefreshSeq: 0,
   tradeSetupSeq: 0,
-  tradeSignalSeq: 0,
+  chartRefreshSeq: 0,
   ltpTickSeq: 0,
   highlightedActionId: null,
   setNiftyPrice: (price, source) =>
-    set((s) => ({
-      niftyPrice: price,
-      tickSource: source ?? s.tickSource,
-      lastUpdate: new Date().toISOString(),
-      ltpTickSeq: Date.now(),
-    })),
+    set((s) => {
+      const tickSource = source ?? s.tickSource;
+      if (price === s.niftyPrice && tickSource === s.tickSource) return s;
+      return {
+        niftyPrice: price,
+        tickSource,
+        lastUpdate: new Date().toISOString(),
+        ltpTickSeq: Date.now(),
+      };
+    }),
   setOptionPremiums: (ce, pe, keys) =>
     set((s) => {
       const ceKeyChanged =
         keys?.ceInstrumentKey != null && keys.ceInstrumentKey !== s.ceInstrumentKey;
       const peKeyChanged =
         keys?.peInstrumentKey != null && keys.peInstrumentKey !== s.peInstrumentKey;
+      const cePremium =
+        ce !== null && ce !== undefined ? ce : ceKeyChanged ? null : s.cePremium;
+      const pePremium =
+        pe !== null && pe !== undefined ? pe : peKeyChanged ? null : s.pePremium;
+      const ceInstrumentKey = keys?.ceInstrumentKey ?? s.ceInstrumentKey;
+      const peInstrumentKey = keys?.peInstrumentKey ?? s.peInstrumentKey;
+      const ceStrike = keys?.ceStrike ?? s.ceStrike;
+      const peStrike = keys?.peStrike ?? s.peStrike;
+      const ceSymbol = keys?.ceSymbol ?? s.ceSymbol;
+      const peSymbol = keys?.peSymbol ?? s.peSymbol;
+      const tickSource = keys?.source ?? s.tickSource;
+      if (
+        cePremium === s.cePremium &&
+        pePremium === s.pePremium &&
+        ceInstrumentKey === s.ceInstrumentKey &&
+        peInstrumentKey === s.peInstrumentKey &&
+        ceStrike === s.ceStrike &&
+        peStrike === s.peStrike &&
+        ceSymbol === s.ceSymbol &&
+        peSymbol === s.peSymbol &&
+        tickSource === s.tickSource
+      ) {
+        return s;
+      }
       return {
-        cePremium:
-          ce !== null && ce !== undefined ? ce : ceKeyChanged ? null : s.cePremium,
-        pePremium:
-          pe !== null && pe !== undefined ? pe : peKeyChanged ? null : s.pePremium,
-        ceInstrumentKey: keys?.ceInstrumentKey ?? s.ceInstrumentKey,
-        peInstrumentKey: keys?.peInstrumentKey ?? s.peInstrumentKey,
-        ceStrike: keys?.ceStrike ?? s.ceStrike,
-        peStrike: keys?.peStrike ?? s.peStrike,
-        ceSymbol: keys?.ceSymbol ?? s.ceSymbol,
-        peSymbol: keys?.peSymbol ?? s.peSymbol,
-        tickSource: keys?.source ?? s.tickSource,
+        cePremium,
+        pePremium,
+        ceInstrumentKey,
+        peInstrumentKey,
+        ceStrike,
+        peStrike,
+        ceSymbol,
+        peSymbol,
+        tickSource,
         lastUpdate: new Date().toISOString(),
         ltpTickSeq: Date.now(),
       };
     }),
   mergeOptionLtps: (ltps) =>
-    set((s) => ({
-      optionLtps: { ...s.optionLtps, ...ltps },
-      lastUpdate: new Date().toISOString(),
-      ltpTickSeq: Date.now(),
-    })),
+    set((s) => {
+      let changed = false;
+      const next = { ...s.optionLtps };
+      for (const [key, value] of Object.entries(ltps)) {
+        if (next[key] !== value) {
+          next[key] = value;
+          changed = true;
+        }
+      }
+      if (!changed) return s;
+      return {
+        optionLtps: next,
+        lastUpdate: new Date().toISOString(),
+        ltpTickSeq: Date.now(),
+      };
+    }),
+  applyNiftyTick: (patch) =>
+    set((s) => {
+      let optionLtps = s.optionLtps;
+      let ltpsChanged = false;
+      if (patch.optionLtps && Object.keys(patch.optionLtps).length > 0) {
+        const next = { ...s.optionLtps };
+        for (const [key, value] of Object.entries(patch.optionLtps)) {
+          if (next[key] !== value) {
+            next[key] = value;
+            ltpsChanged = true;
+          }
+        }
+        if (ltpsChanged) optionLtps = next;
+      }
+
+      const ceKey =
+        patch.ceInstrumentKey !== undefined
+          ? patch.ceInstrumentKey
+          : s.ceInstrumentKey;
+      const peKey =
+        patch.peInstrumentKey !== undefined
+          ? patch.peInstrumentKey
+          : s.peInstrumentKey;
+      const ceKeyChanged =
+        patch.ceInstrumentKey != null && patch.ceInstrumentKey !== s.ceInstrumentKey;
+      const peKeyChanged =
+        patch.peInstrumentKey != null && patch.peInstrumentKey !== s.peInstrumentKey;
+
+      let cePremium = s.cePremium;
+      if (patch.cePremium !== undefined) {
+        cePremium =
+          patch.cePremium !== null
+            ? patch.cePremium
+            : ceKeyChanged
+              ? null
+              : s.cePremium;
+      }
+      let pePremium = s.pePremium;
+      if (patch.pePremium !== undefined) {
+        pePremium =
+          patch.pePremium !== null
+            ? patch.pePremium
+            : peKeyChanged
+              ? null
+              : s.pePremium;
+      }
+
+      const niftyPrice =
+        patch.nifty !== undefined && Number.isFinite(patch.nifty)
+          ? patch.nifty
+          : s.niftyPrice;
+      const ceStrike =
+        patch.ceStrike !== undefined ? patch.ceStrike : s.ceStrike;
+      const peStrike =
+        patch.peStrike !== undefined ? patch.peStrike : s.peStrike;
+      const ceSymbol =
+        patch.ceSymbol !== undefined ? patch.ceSymbol : s.ceSymbol;
+      const peSymbol =
+        patch.peSymbol !== undefined ? patch.peSymbol : s.peSymbol;
+      const tickSource = patch.source ?? s.tickSource;
+
+      const unchanged =
+        niftyPrice === s.niftyPrice &&
+        cePremium === s.cePremium &&
+        pePremium === s.pePremium &&
+        ceKey === s.ceInstrumentKey &&
+        peKey === s.peInstrumentKey &&
+        ceStrike === s.ceStrike &&
+        peStrike === s.peStrike &&
+        ceSymbol === s.ceSymbol &&
+        peSymbol === s.peSymbol &&
+        tickSource === s.tickSource &&
+        !ltpsChanged;
+      if (unchanged) return s;
+
+      return {
+        niftyPrice,
+        cePremium,
+        pePremium,
+        ceInstrumentKey: ceKey,
+        peInstrumentKey: peKey,
+        ceStrike,
+        peStrike,
+        ceSymbol,
+        peSymbol,
+        optionLtps,
+        tickSource,
+        lastUpdate: new Date().toISOString(),
+        ltpTickSeq: Date.now(),
+      };
+    }),
   setActiveAlert: (alert) => set({ activeAlert: alert }),
   setHighlightedActionId: (id) => set({ highlightedActionId: id }),
   setChartCandle: (update) => set({ chartCandle: update }),
-  setChartTick: (update) =>
-    set((s) => ({ chartTick: update, chartTickSeq: s.chartTickSeq + 1 })),
   setChartRefresh: (update) =>
     set((s) => ({ chartRefresh: update, chartRefreshSeq: s.chartRefreshSeq + 1 })),
-  setTradeSetup: (setup) =>
-    set((s) => ({ tradeSetup: setup, tradeSetupSeq: s.tradeSetupSeq + 1 })),
-  setTradeSignal: (signal) =>
-    set((s) => ({ tradeSignal: signal, tradeSignalSeq: s.tradeSignalSeq + 1 })),
+  notifyTradeSetup: () =>
+    set((s) => ({ tradeSetupSeq: s.tradeSetupSeq + 1 })),
   resetChartLive: () =>
     set({
-      chartTick: null,
       chartCandle: null,
       chartRefresh: null,
-      chartTickSeq: 0,
       chartRefreshSeq: 0,
     }),
 }));

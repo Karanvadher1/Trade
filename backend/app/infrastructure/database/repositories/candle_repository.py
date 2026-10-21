@@ -123,6 +123,27 @@ class CandleRepository(ICandleRepository):
         )
         return [self._to_entity(r) for r in result.scalars().all()]
 
+    async def get_closed_in_range(
+        self,
+        symbol: str,
+        timeframe: str,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> list[Candle]:
+        """Closed candles with timestamp in [start_utc, end_utc] (UTC-naive)."""
+        result = await self._session.execute(
+            select(CandleModel)
+            .where(
+                CandleModel.symbol == symbol,
+                CandleModel.timeframe == timeframe,
+                CandleModel.is_closed.is_(True),
+                CandleModel.timestamp >= start_utc,
+                CandleModel.timestamp <= end_utc,
+            )
+            .order_by(CandleModel.timestamp.asc())
+        )
+        return [self._to_entity(r) for r in result.scalars().all()]
+
     async def get_forming_candle(self, symbol: str, timeframe: str) -> Candle | None:
         result = await self._session.execute(
             select(CandleModel)

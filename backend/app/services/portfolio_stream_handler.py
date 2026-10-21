@@ -186,6 +186,55 @@ async def handle_portfolio_update(
             meta["ws_synced_at"] = payload.get("order_timestamp")
             meta["portfolio_stream"] = True
             execution.metadata_ = meta
+
+            # Table 2 — persist Upstox WS truth and bridge via tag / order_id.
+            try:
+                from app.services.order_bridge import (
+                    sync_execution_meta_from_broker,
+                    upsert_broker_order,
+                )
+
+                await upsert_broker_order(
+                    session,
+                    {**snapshot, "tag": payload.get("tag") or meta.get("app_order_tag")},
+                    tag=payload.get("tag") or meta.get("app_order_tag"),
+                )
+                await sync_execution_meta_from_broker(session, execution, leg=leg)
+            except Exception:
+                logger.exception("Broker order bridge upsert failed for %s", order_id)
+
+            # Buy fill → place Target+SL at broker immediately (no sync-poll wait).
+            if leg == "buy":
+                from app.services.auto_exit import try_place_auto_exit_if_needed
+
+                await try_place_auto_exit_if_needed(session, execution, signal)
+
+            # Sell fill (target or SL) → cancel OCO sibling + update parent.
+            elif leg == "sell":
+                broker_status = str(snapshot.get("status") or "").lower()
+                filled = int(snapshot.get("filled_quantity") or 0)
+                qty = int(snapshot.get("quantity") or execution.quantity or 0)
+                sell_done = broker_status in {
+                    "complete",
+                    "completed",
+                    "filled",
+                    "traded",
+                } or (qty > 0 and filled >= qty)
+                if sell_done:
+                    from app.services.order_status_sync import _update_parent_after_sell_sync
+
+                    sell_meta = dict(execution.metadata_ or {})
+                    await _update_parent_after_sell_sync(
+                        session,
+                        execution,
+                        sell_meta,
+                        {
+                            "status": "filled",
+                            "phase": PHASE_COMPLETE,
+                            "target_avg_price": snapshot.get("average_price"),
+                        },
+                        None,
+                    )
         else:
             meta = dict(execution.metadata_ or {})
             if payload.get("rules"):

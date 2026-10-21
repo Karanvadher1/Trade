@@ -41,6 +41,9 @@ async def test_execute_order_commits_record_before_upstox(active_signal):
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
     signal_repo.has_buy_for_setup_pair.return_value = False
+    signal_repo.has_buy_for_nifty_setup.return_value = False
+    signal_repo.has_buy_for_equivalent_nifty_setup.return_value = False
+    signal_repo.has_buy_for_instrument_today.return_value = False
 
     call_order: list[str] = []
 
@@ -67,9 +70,12 @@ async def test_execute_order_commits_record_before_upstox(active_signal):
 
     audit_repo = AsyncMock()
 
+    setup_repo = AsyncMock()
+    setup_repo.get_by_id.return_value = None
+
     service = OrderExecutionService(
         signal_repo=signal_repo,
-        setup_repo=AsyncMock(),
+        setup_repo=setup_repo,
         order_service=order_service,
         risk_manager=MagicMock(),
         audit_repo=audit_repo,
@@ -80,10 +86,21 @@ async def test_execute_order_commits_record_before_upstox(active_signal):
     with patch(
         "app.services.order_status_sync.fetch_order_details_after_place",
         new_callable=AsyncMock,
+    ), patch(
+        "app.services.order_bridge.create_app_order",
+        new_callable=AsyncMock,
+        return_value=MagicMock(tag="TATEST"),
+    ), patch(
+        "app.services.order_bridge.upsert_broker_order",
+        new_callable=AsyncMock,
     ), patch.object(
         service,
         "_resolve_instrument_ltp",
         new=AsyncMock(return_value=120.0),
+    ), patch.object(
+        service,
+        "_retire_traded_setups",
+        new_callable=AsyncMock,
     ):
         await service.execute_order(
             active_signal.id,
@@ -114,6 +131,9 @@ async def test_execute_order_records_failure_when_broker_rejects(active_signal):
     signal_repo.has_pending_buy_for_signal.return_value = False
     signal_repo.has_pending_buy_for_setup_pair.return_value = False
     signal_repo.has_buy_for_setup_pair.return_value = False
+    signal_repo.has_buy_for_nifty_setup.return_value = False
+    signal_repo.has_buy_for_equivalent_nifty_setup.return_value = False
+    signal_repo.has_buy_for_instrument_today.return_value = False
 
     order_service = AsyncMock()
     order_service.place_market_order.side_effect = UpstoxAPIError(
@@ -127,9 +147,12 @@ async def test_execute_order_records_failure_when_broker_rejects(active_signal):
 
     audit_repo = AsyncMock()
 
+    setup_repo = AsyncMock()
+    setup_repo.get_by_id.return_value = None
+
     service = OrderExecutionService(
         signal_repo=signal_repo,
-        setup_repo=AsyncMock(),
+        setup_repo=setup_repo,
         order_service=order_service,
         risk_manager=MagicMock(),
         audit_repo=audit_repo,
@@ -137,7 +160,17 @@ async def test_execute_order_records_failure_when_broker_rejects(active_signal):
         lot_size_service=LotSizeService(FakeMarketData([])),
     )
 
-    with patch.object(
+    with patch(
+        "app.services.order_bridge.create_app_order",
+        new_callable=AsyncMock,
+        return_value=MagicMock(tag="TATEST"),
+    ), patch(
+        "app.services.order_bridge.upsert_broker_order",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.services.order_execution.broadcast_order_executed",
+        new_callable=AsyncMock,
+    ), patch.object(
         service,
         "_resolve_instrument_ltp",
         new=AsyncMock(return_value=120.0),

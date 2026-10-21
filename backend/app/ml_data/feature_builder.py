@@ -11,13 +11,12 @@ from app.config import get_settings
 from app.core.domain.entities.candle import Candle, OptionCandle
 from app.core.domain.entities.trade_setup import TradeSetup
 from app.core.domain.entities.trade_signal import TradeSignal
+from app.core.domain.enums import LevelScope
 from app.core.domain.value_objects.support_resistance import SupportResistanceLevel
 from app.filters.ema_filter import compute_ema
 from app.services.option_selector import SelectedOption
 from app.services.strategy_timeframe import AFTERNOON_ALGO_TF, MORNING_ALGO_TF, MORNING_END
 from app.services.support_resistance import SupportResistanceEngine
-
-LOCAL_SR_LOOKBACK = 50
 
 
 def _f(value: Any) -> float | None:
@@ -225,15 +224,14 @@ def build_signal_features(
     premium = float(signal.option_premium)
     direction = signal.direction.value
 
-    local_levels = sr_engine.compute_levels(nifty_candles[-LOCAL_SR_LOOKBACK:])
-    global_levels = sr_levels or sr_engine.compute_levels(nifty_candles)
+    global_levels = sr_levels or sr_engine.compute_levels(
+        nifty_candles, scope=LevelScope.GLOBAL
+    )
 
-    local_sup = _nearest_level(signal.nifty_value, local_levels, want_support=True)
-    local_res = _nearest_level(signal.nifty_value, local_levels, want_support=False)
     global_sup = _nearest_level(signal.nifty_value, global_levels, want_support=True)
     global_res = _nearest_level(signal.nifty_value, global_levels, want_support=False)
-    nearest_sup = _nearest_level(signal.nifty_value, global_levels, want_support=True)
-    nearest_res = _nearest_level(signal.nifty_value, global_levels, want_support=False)
+    nearest_sup = global_sup
+    nearest_res = global_res
 
     # Fall back to signal prices if engine had no levels
     nearest_sup_px = float(nearest_sup.price) if nearest_sup else float(signal.nearest_support)
@@ -337,8 +335,9 @@ def build_signal_features(
 
     features.update(_setup_fields("nifty", nifty_setup, signal.nifty_value, now))
     features.update(_setup_fields("option", option_setup, signal.option_premium, now))
-    features.update(_level_fields("local_support", local_sup, spot))
-    features.update(_level_fields("local_resistance", local_res, spot))
+    # local_* kept as null for schema compatibility with older ML snapshots
+    features.update(_level_fields("local_support", None, spot))
+    features.update(_level_fields("local_resistance", None, spot))
     features.update(_level_fields("global_support", global_sup, spot))
     features.update(_level_fields("global_resistance", global_res, spot))
     features.update(_level_fields("nearest_support_level", nearest_sup, spot))

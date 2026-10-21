@@ -30,9 +30,6 @@ def get_algo_timeframe(
     - 10:30–15:30 → 3m
     - If a trade pipeline started on 1m, keep 1m until that trade completes.
     """
-    if active_trade_timeframe:
-        return active_trade_timeframe
-
     settings = get_settings()
     tz = ZoneInfo(settings.timezone)
     ts = ts or datetime.now(tz)
@@ -44,11 +41,12 @@ def get_algo_timeframe(
     open_t = _parse_time(settings.market_open_time)
     t = local.time()
 
-    if open_t <= t < MORNING_END:
-        return MORNING_ALGO_TF
-    if MORNING_END <= t <= AFTERNOON_END:
-        return AFTERNOON_ALGO_TF
-    return AFTERNOON_ALGO_TF
+    scheduled = MORNING_ALGO_TF if open_t <= t < MORNING_END else AFTERNOON_ALGO_TF
+    if active_trade_timeframe and (
+        active_trade_timeframe != MORNING_ALGO_TF or scheduled == MORNING_ALGO_TF
+    ):
+        return active_trade_timeframe
+    return scheduled
 
 
 async def resolve_trade_calculation_timeframe(
@@ -61,8 +59,14 @@ async def resolve_trade_calculation_timeframe(
     Resolve timeframe for trade setup/signal calculation.
     Uses live engine lock when provided; otherwise checks DB for ongoing 1m trades.
     """
+    scheduled_tf = get_algo_timeframe(ts)
     if in_memory_lock:
         return get_algo_timeframe(ts, active_trade_timeframe=in_memory_lock)
+
+    # Do not let stale morning setups in the database hold the afternoon
+    # strategy on 1m after the scheduled 10:30 cutoff.
+    if scheduled_tf != MORNING_ALGO_TF:
+        return scheduled_tf
 
     from app.core.domain.enums import AssetType
     from app.infrastructure.database.repositories.trade_repository import (
@@ -93,7 +97,7 @@ async def resolve_trade_calculation_timeframe(
         ):
             return MORNING_ALGO_TF
 
-    return get_algo_timeframe(ts)
+    return scheduled_tf
 
 
 def user_chart_timeframes() -> list[str]:
